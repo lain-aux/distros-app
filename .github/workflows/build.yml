@@ -24,8 +24,9 @@ jobs:
           set -x
           SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0"
-          "$SDKMANAGER" "platforms;android-37.1" || echo "android-37.1 is not offered by this SDK channel"
+          # The package for API 37 with minor 1 is named platforms;android-37.1; there is
+          # no plain "platforms;android-37" in the SDK repository.
+          "$SDKMANAGER" "platforms;android-37.1" "build-tools;37.0.0" "platform-tools"
           "$SDKMANAGER" --list_installed | sed -n '1,40p'
 
       - uses: gradle/actions/setup-gradle@v4
