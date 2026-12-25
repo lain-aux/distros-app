@@ -1,0 +1,525 @@
+package dev.auroxion.distros.data
+
+/**
+ * How a distro's desktop gets started inside the container.
+ *
+ * zygone never starts a desktop. It provides the socket at /run/zygone/wayland-0
+ * and the env file at /run/zygone/env, and its docs ship units for Plasma, Plasma
+ * Mobile and XFCE that start the desktop when the socket appears. An image with
+ * no such unit (his phosh image has none) has to be started by hand, and this
+ * does it the way zygone's own units do it (its docs/desktops folder), starting
+ * the compositor itself rather than any script the image ships:
+ *
+ *   Environment=HOME=/root XDG_RUNTIME_DIR=/run/user/0
+ *   Environment=WAYLAND_DISPLAY=/run/zygone/wayland-0
+ *   ExecStartPre=/bin/mkdir -p -m 700 /run/user/0
+ *   ExecStart=/usr/bin/dbus-run-session /usr/bin/startplasma-wayland
+ *
+ * A compositor with no XDG_RUNTIME_DIR of its own dies at once, which is why the
+ * env file alone is not enough: it carries only WAYLAND_DISPLAY.
+ */
+object DesktopLauncher {
+
+    data class Plan(
+        val command: String?,
+        val user: String,
+        val foundBy: String,
+        val label: String = "",
+        /** The compositor's own arguments, composed by the app. */
+        val args: String = "",
+    )
+
+    /** The desktops zygone ships units for, in its own order, then the rest. */
+    private data class Recipe(val path: String, val label: String, val dbus: Boolean)
+
+    private val RECIPES = listOf(
+        Recipe("/usr/bin/startplasma-wayland", "Plasma", true),
+        Recipe("/usr/bin/startplasmamobile", "Plasma Mobile", true),
+        Recipe("/usr/bin/startxfce4", "XFCE", false),
+        Recipe("/usr/bin/phosh-session", "Phosh", true),
+        Recipe("/usr/bin/sway", "sway", false),
+        Recipe("/usr/bin/labwc", "labwc", false),
+        Recipe("/usr/bin/weston", "Weston", false),
+        Recipe("/usr/bin/cage", "cage", false),
+    )
+
+    /** Scripts an image ships for itself, tried after the desktops above. */
+    private val SCRIPTS = listOf(
+        "/usr/local/bin/start-desktop",
+        "/usr/local/bin/start-desktop.sh",
+        "/usr/local/bin/desktop.sh",
+        "/usr/bin/start-desktop",
+    )
+
+    suspend fun units(name: String): List<String> =
+        Shell.su("${Ds.BIN} --name='$name' run 'ls /etc/systemd/system/zygone-* 2>/dev/null'", 25_000)
+            .output.lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it.contains("zygone-") }
+
+    /**
+     * The image's own `desktop` command. The owner starts a distro's GUI with
+     * exactly that, typed in the distro's terminal, so when it is there it wins
+     * over anything this app would assemble.
+     */
+    suspend fun desktopCommand(name: String): String? {
+        val found = Shell.su(
+            "${Ds.BIN} --name='$name' run 'command -v desktop 2>/dev/null; ls /usr/local/bin/desktop /usr/bin/desktop 2>/dev/null'",
+            25_000,
+        ).output.lines().map { it.trim() }.firstOrNull { it.startsWith("/") }
+        return found
+    }
+
+    /** Everything the probe looks for, in the order it looks, for the message
+     * that says a container has no desktop at all. */
+    val LOOKED_FOR: List<String> =
+        listOf("/usr/bin/phoc") + RECIPES.map { it.path } + SCRIPTS
+
+    /**
+     * Finds the desktop this container actually has, in the order that matters:
+     * the image's own `desktop` command first, then the standard session starters
+     * in zygone's own preference order, then an image's private script. The user
+     * comes from the container's own account list, so it is the same account the
+     * picker shows, and root is as valid a choice as any other.
+     */
+    suspend fun discover(name: String): Plan {
+        // The account the picker would offer: a real account whose home holds files,
+        // else the lowest uid, else root. Root is a first-class desktop user here; the
+        // only thing that used to refuse it was the image's own `desktop` script, which
+        // this app does not call.
+        val user = runCatching { DesktopAccountProbe.read(name).suggested }.getOrNull()
+            ?: if (Shell.su("${Ds.BIN} --name='$name' run 'id -u aux >/dev/null 2>&1'", 20_000).ok) "aux" else "root"
+
+        // Phosh, started the way the image's own `desktop` script started it: the
+        // script's last line is `exec dbus-run-session -- phoc -S --no-xwayland
+        // -C /usr/share/phosh/phoc.ini -E start-phosh`. phoc is the compositor, so
+        // the app runs phoc itself, with those flags, and composes the environment
+        // the script used to set up.
+        val phoc = Shell.su(
+            "${Ds.BIN} --name='$name' run 'test -x /usr/bin/phoc && test -f /usr/share/phosh/phoc.ini && " +
+                "command -v start-phosh >/dev/null 2>&1 && echo yes'",
+            20_000,
+        ).output.contains("yes")
+        if (phoc) {
+            return Plan(
+                command = "/usr/bin/phoc",
+                user = user,
+                foundBy = "the image's Phosh, phoc with its own ini",
+                label = "Phosh",
+                args = "-S --no-xwayland -C /usr/share/phosh/phoc.ini -E start-phosh",
+            )
+        }
+        // PATH first, then the absolute path: a distro that puts its session
+        // somewhere other than /usr/bin is still found, and the answer says which
+        // way it was found.
+        for (recipe in RECIPES) {
+            val base = recipe.path.substringAfterLast('/')
+            val onPath = Shell.su(
+                "${Ds.BIN} --name='$name' run 'command -v $base 2>/dev/null'",
+                20_000,
+            ).output.lines().map { it.trim() }.firstOrNull { it.startsWith("/") }
+            if (onPath != null) {
+                return Plan(onPath, user, "the image's ${recipe.label}, on PATH as $onPath", recipe.label)
+            }
+            if (Shell.su("${Ds.BIN} --name='$name' run 'test -x ${recipe.path}'", 20_000).ok) {
+                return Plan(recipe.path, user, "the image's ${recipe.label}, ${recipe.path}", recipe.label)
+            }
+        }
+        for (script in SCRIPTS) {
+            val base = script.substringAfterLast('/')
+            val onPath = Shell.su(
+                "${Ds.BIN} --name='$name' run 'command -v $base 2>/dev/null'",
+                20_000,
+            ).output.lines().map { it.trim() }.firstOrNull { it.startsWith("/") }
+            if (onPath != null) {
+                return Plan(onPath, user, "the image's own $onPath, on PATH", "script")
+            }
+            if (Shell.su("${Ds.BIN} --name='$name' run 'test -x $script'", 20_000).ok) {
+                return Plan(script, user, "the image's own $script", "script")
+            }
+        }
+        return Plan(null, user, "nothing found")
+    }
+
+    /**
+     * The variables zygone publishes for the guest, read out of its own file and
+     * exported by the app. The file carries WAYLAND_DISPLAY and whatever else the
+     * daemon decided; sourcing it from a script was the old way of getting them.
+     */
+    suspend fun zygoneEnv(name: String): Map<String, String> {
+        val r = Shell.su("${Ds.BIN} --name='$name' run 'cat /run/zygone/env 2>/dev/null'", 20_000)
+        if (!r.ok) return emptyMap()
+        return r.output.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") && it.contains("=") }
+            .associate { it.substringBefore("=").trim() to it.substringAfter("=").trim().trim('"').trim('\'') }
+    }
+
+    /**
+     * The image's own `desktop` command, started the way it insists on.
+     *
+     * From the image itself (ZygOS-DroidSpaces v0.4.0): /usr/local/bin/desktop is
+     * a POSIX shell script that refuses to run as root and tells you to use
+     * `su aux -c desktop`; it does not set HOME, so HOME must be /home/aux before
+     * it is called or gnome-keyring, dconf and xdg-user-dirs break; it sources
+     * /run/zygone/env for WAYLAND_DISPLAY and exits 1 without it; it probes
+     * XDG_RUNTIME_DIR itself; it needs /dev/shm writable; and it ends with
+     * `exec dbus-run-session -- phoc -S --no-xwayland -C /usr/share/phosh/phoc.ini
+     * -E start-phosh`, so the process it becomes is phoc, and when it exits the
+     * desktop is over.
+     *
+     * A second copy does not help: it fails on the socket and the Xwayland bind.
+     * So one is started, its pid is kept, and the caller watches that.
+     */
+    /**
+     * Ends a desktop left running in the container.
+     *
+     * A desktop holds the socket it connected to. A launch runs zygone stop and
+     * then daemon, which makes a new /data/local/zygone/guest/wayland-0 and
+     * unlinks the old one, so a desktop from an earlier session can never connect
+     * again: it is an orphan, and waiting for it is waiting for nothing.
+     */
+    suspend fun stopExisting(name: String): String {
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'pid=\$(cat /tmp/zygone-desktop.pid 2>/dev/null); " +
+                "if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null; then " +
+                "kill \"\$pid\" 2>/dev/null; sleep 1; kill -9 \"\$pid\" 2>/dev/null; echo killed \$pid; " +
+                "else echo none; fi'",
+            30_000,
+        ).output
+        return out.trim()
+    }
+
+    /**
+     * The uid the desktop really runs as, asked through the same wrapper that
+     * started it. A switch that silently fell back to root is the difference
+     * between "as aux" and the truth, and the journal has to show the truth.
+     */
+    suspend fun effectiveUid(name: String, user: String): String {
+        val arg = if (user == "root" || user.isBlank()) "" else "--user=$user "
+        val out = Shell.su("${Ds.BIN} --name='$name' ${arg}run 'id -u'", 20_000).output.trim()
+        return out.lines().lastOrNull { it.isNotBlank() }?.trim().orEmpty()
+    }
+
+    /** Whether the image's desktop is still the process it became. */
+    suspend fun alivePid(name: String): Boolean {
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'kill -0 \$(cat /tmp/zygone-desktop.pid 2>/dev/null) 2>/dev/null && echo alive || echo dead'",
+            20_000,
+        ).output
+        return out.contains("alive")
+    }
+
+    /** The lines of zygone's env file exactly as zygone wrote them. */
+    suspend fun zygoneEnvLines(name: String): List<String> =
+        Shell.su("${Ds.BIN} --name='$name' run 'cat /run/zygone/env 2>/dev/null'", 20_000)
+            .output.lines().map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+
+    /**
+     * Everything the desktop owns belongs to the desktop's user.
+     *
+     * His rule: the desktop runs as the configured user, and root is only for what
+     * genuinely needs it. A root-owned file in that user's home or cache is a fault,
+     * and it is also a candidate cause of the phosh abort: the failing loader binds
+     * ~/.cache/glycin and ~/.cache/fontconfig, and cannot use them if they are not
+     * that user's.
+     *
+     * Returns what was found, so the launch note says whether ownership was ever a
+     * problem rather than the app silently repairing it.
+     */
+    /** The desktop user's home and runtime directory, asked inside the container. */
+    suspend fun homeAndRuntime(name: String, user: String): Pair<String, String> {
+        val uid = Shell.su("${Ds.BIN} --name='$name' run 'id -u $user 2>/dev/null'", 20_000)
+            .output.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) }
+        val home = Shell.su("${Ds.BIN} --name='$name' run 'getent passwd $user 2>/dev/null | cut -d: -f6'", 20_000)
+            .output.lines().map { it.trim() }.firstOrNull { it.startsWith("/") } ?: "/root"
+        return home to "/run/user/${uid ?: "0"}"
+    }
+
+    suspend fun ownUserPaths(name: String, user: String, home: String, runtime: String): String {
+        // Root and a regular account take the same path through here. Root needs it as
+        // much as anyone: /run/user/0 has to exist, be 700 and be root's before a
+        // compositor will start, and root's own caches have to be root's.
+        val userArg = if (user == "root") "" else "--user=$user "
+        // Made by the user, so they are the user's from the start.
+        Shell.su(
+            "${Ds.BIN} --name='$name' ${userArg}run 'mkdir -p \"$home/.cache/glycin\" \"$home/.cache/fontconfig\" \"$home/.config\" \"$home/.local/share\" 2>/dev/null; true'",
+            25_000,
+        )
+        // Then anything already there that root left behind is handed over, including
+        // the runtime dir and this app's own files in /tmp.
+        // A file in this user's home that another account owns is a fault for root too
+        // (something ran as root in a home it did not own). The scan is skipped only
+        // when root is the owner, where every root-owned file is correct.
+        val scan = if (user == "root") ""
+        else "left=\$(find \"$home\" -maxdepth 3 ! -user $user 2>/dev/null | head -n 5); " +
+            "if [ -n \"\$left\" ]; then echo __NOTOWNED__; echo \"\$left\"; fi; "
+        val repair = Shell.su(
+            "${Ds.BIN} --name='$name' run 'chown -R $user \"$home/.cache\" \"$home/.config\" \"$home/.local\" 2>/dev/null; " +
+                "chown $user $runtime 2>/dev/null; chmod 700 $runtime 2>/dev/null; " +
+                "chown $user /tmp/zygone-desktop.sh /tmp/zygone-start.sh /tmp/zygone-desktop.log /tmp/zygone-desktop.pid 2>/dev/null; " +
+                scan + "true'",
+            40_000,
+        ).output
+        val leftovers = repair.lines().dropWhile { !it.contains("__NOTOWNED__") }.drop(1)
+            .map { it.trim() }.filter { it.isNotBlank() }
+        Journal.record(
+            "desktop paths for '$name' owned by $user",
+            0,
+            when {
+                user == "root" -> "the desktop runs as root, so $home and $runtime are root's"
+                leftovers.isEmpty() -> "nothing in $home belonged to another account"
+                else -> "handed these back to $user: " + leftovers.joinToString(", ")
+            },
+        )
+        return if (leftovers.isEmpty()) "" else
+            "These belonged to another account in $home and are now $user's: " + leftovers.joinToString(", ")
+    }
+
+    /** What the loader needs, and what stopped it, for one account. */
+    data class LoaderProbe(
+        val cacheWritable: Boolean,
+        val bwrap: Boolean?,
+        val detail: String,
+    )
+
+    /**
+     * The two candidate causes of the phosh abort, told apart instead of both being
+     * patched blindly: can this account write the cache the glycin loader binds
+     * (~/.cache/glycin, ~/.cache/fontconfig), and can bwrap make a namespace here as
+     * this account. A cache that cannot be written is ownership; a bwrap that cannot
+     * unshare is the sandbox itself. Both are asked as the account that will run the
+     * desktop, so root and a regular account get the same treatment.
+     */
+    suspend fun probeLoader(name: String, user: String, home: String): LoaderProbe {
+        val userArg = if (user == "root") "" else "--user=$user "
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' ${userArg}run 'mkdir -p \"$home/.cache/glycin\" \"$home/.cache/fontconfig\" 2>/dev/null && " +
+                "touch \"$home/.cache/glycin/.probe\" 2>/dev/null && echo __CACHEOK__ || echo __CACHEFAIL__; " +
+                "command -v bwrap >/dev/null 2>&1 || { echo __NOBWRAP__; exit 0; }; " +
+                "bwrap --unshare-all --dev-bind / / true >/tmp/bwrap-probe.log 2>&1; echo \"__RC__\$?\"; " +
+                "head -n 3 /tmp/bwrap-probe.log; " +
+                "unshare -U true >/tmp/unshare-probe.log 2>&1; echo \"__URC__\$?\"; " +
+                "head -n 2 /tmp/unshare-probe.log'",
+            40_000,
+        ).output
+        val cacheOk = out.contains("__CACHEOK__")
+        val rc = Regex("__RC__([0-9]+)").find(out)?.groupValues?.get(1)?.toIntOrNull()
+        // The plain user-namespace call on its own, so the journal says whether the
+        // kernel refuses the namespace or bwrap fails for its own reasons.
+        val unshareRc = Regex("__URC__([0-9]+)").find(out)?.groupValues?.get(1)?.toIntOrNull()
+        val bwrap = if (out.contains("__NOBWRAP__")) null else rc?.let { it == 0 }
+        var why = out.lines().map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("__") }.joinToString(" ").take(240)
+        if (unshareRc != null) {
+            why = (why + " · unshare -U " + if (unshareRc == 0) "works" else "fails with $unshareRc").take(300)
+        }
+        if (bwrap == false) {
+            // The kernel first, because nothing in the container can change it: without
+            // CONFIG_USER_NS there is no user namespace to unshare, and no Droidspaces
+            // setting (allow_sandboxing, privileged=full) can supply one.
+            val facts = runCatching { Kernel.facts() }.getOrNull()
+            if (facts?.userNamespaces == false) {
+                why = (why + " — this phone's kernel has no CONFIG_USER_NS: it cannot create a user " +
+                    "namespace at all, so bwrap cannot work in any container here. That is a missing " +
+                    "kernel feature, not a setting. The image and web sandboxes are off for this " +
+                    "desktop because of it. A kernel built with CONFIG_USER_NS, devtmpfs, " +
+                    "CONFIG_MACVLAN and IPv6 NAT would remove this and the network limits.").take(600)
+                Journal.record(
+                    "sandbox unavailable for '$name': the kernel has no CONFIG_USER_NS",
+                    1,
+                    "GLYCIN_DISABLE_SANDBOX and WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS are set for this " +
+                        "desktop only, and only because of that; nothing inside the container can change it",
+                )
+                return LoaderProbe(cacheOk, bwrap, why)
+            }
+            // allow_sandboxing only matters when Droidspaces installs its seccomp
+            // filter at all. ds_seccomp_apply_minimal() returns before adding any rule
+            // when privileged_mask has DS_PRIV_NOSEC (src/security/seccomp.c), and
+            // privileged=full is DS_PRIV_FULL 0xFF, which includes it
+            // (src/include/droidspaces.h, src/config/parse.c). So with privileged=full
+            // the filter that would EPERM unshare(CLONE_NEWUSER) is never installed,
+            // and the setting is inert rather than the cause.
+            val cfg = runCatching { Ds.config(name) }.getOrDefault(emptyMap())
+            val priv = (cfg["privileged"] ?: "").lowercase()
+            val filterInstalled = !(priv.contains("full") || priv.contains("noseccomp"))
+            val allowed = cfg["allow_sandboxing"]
+            why = when {
+                !filterInstalled -> (why + " — privileged=${cfg["privileged"]} includes noseccomp, so " +
+                    "Droidspaces installs no seccomp filter here and allow_sandboxing=${allowed ?: "unset"} " +
+                    "plays no part in this").take(420)
+                allowed == "0" || allowed == "false" -> (why + " — allow_sandboxing=$allowed installs the " +
+                    "seccomp filter that returns EPERM for unshare(CLONE_NEWUSER) and clone(CLONE_NEWUSER)").take(420)
+                else -> why
+            }
+        }
+        Journal.record(
+            "loader probe for '$name' as $user",
+            if (cacheOk && bwrap != false) 0 else 1,
+            "cache " + (if (cacheOk) "writable" else "NOT writable") + " · bwrap " +
+                when (bwrap) {
+                    true -> "works"
+                    false -> "cannot unshare (exit $rc) " + why
+                    null -> "not installed"
+                },
+        )
+        return LoaderProbe(cacheOk, bwrap, why)
+    }
+
+    private fun base64(text: String): String =
+        android.util.Base64.encodeToString(text.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+
+    /**
+     * Starts the compositor in the background, with the environment composed here.
+     *
+     * Nothing of the command travels as a shell string through the host. The
+     * launcher is written into the container as a file, base64-encoded so that no
+     * `$`, quote or `&` can be expanded on the way in, and then run by name. That
+     * is what was wrong before: the host shell expanded `$!`, `$(cat ...)` and the
+     * env file's own `export` lines, so the container received
+     * "export export WAYLAND_DISPLAY=..." and "echo  > /tmp/zygone-desktop.pid".
+     */
+    suspend fun start(
+        name: String,
+        plan: Plan,
+        graphics: Graphics.Resolution? = null,
+        sandboxWorks: Boolean? = null,
+    ): ShellResult {
+        val command = plan.command ?: return ShellResult(-1, "no desktop command to run")
+        val user = plan.user.ifBlank { "root" }
+
+        val uid = Shell.su("${Ds.BIN} --name='$name' run 'id -u $user 2>/dev/null'", 20_000)
+            .output.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) }
+        val home = Shell.su("${Ds.BIN} --name='$name' run 'getent passwd $user 2>/dev/null | cut -d: -f6'", 20_000)
+            .output.lines().map { it.trim() }.firstOrNull { it.startsWith("/") } ?: "/root"
+        val runtime = "/run/user/${uid ?: "0"}"
+        Shell.su(
+            "${Ds.BIN} --name='$name' run 'mkdir -p -m 700 $runtime; chown $user $runtime 2>/dev/null; true'",
+            20_000,
+        )
+
+        val envLines = runCatching { zygoneEnvLines(name) }.getOrDefault(emptyList())
+        val shm = Shell.su("${Ds.BIN} --name='$name' run 'test -w /dev/shm && echo yes || echo no'", 20_000)
+            .output.contains("yes")
+        if (!shm) Journal.record("desktop start for '$name': /dev/shm is not writable", 1, "some toolkits refuse to start without it")
+
+        val hasDbus = Shell.su("${Ds.BIN} --name='$name' run 'test -x /usr/bin/dbus-run-session'", 20_000).ok
+        val xwayland = plan.label == "XFCE" &&
+            Shell.su("${Ds.BIN} --name='$name' run 'test -x /usr/bin/Xwayland'", 20_000).ok
+
+        val launcher = buildString {
+            append("#!/bin/sh\n")
+            append("# Written by Distros. The compositor, with the environment this app composed.\n")
+            append("export HOME=").append(home).append("\n")
+            append("export XDG_RUNTIME_DIR=").append(runtime).append("\n")
+            // zygone's own file, line for line: it already carries "export KEY=value".
+            envLines.forEach { raw ->
+                val line = raw.removePrefix("export ").trim()
+                if (line.contains("=")) append("export ").append(line).append("\n")
+            }
+            // Again, after the image's own session defaults: the account chosen in the
+            // app owns HOME and the runtime dir, not whatever the image baked into its
+            // session. Otherwise a root desktop would inherit a regular account's
+            // XDG_RUNTIME_DIR and its own caches would be unreachable.
+            append("export HOME=").append(home).append("\n")
+            append("export XDG_RUNTIME_DIR=").append(runtime).append("\n")
+            append("[ -n \"\$WAYLAND_DISPLAY\" ] || export WAYLAND_DISPLAY=/run/zygone/wayland-0\n")
+            graphics?.env?.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
+            // The two sandboxes the image's own launcher turns off when bwrap cannot
+            // work, and only then. Both are real security layers: image decoding and
+            // web content run with the desktop user's privileges, which for a root
+            // desktop means root. They stay off only when this container's own probe
+            // failed, and the journal records that it did.
+            //   glycin (GTK image loaders): GLYCIN_DISABLE_SANDBOX=i-know-the-risks,
+            //   glycin NEWS and glycin-core's RunEnvironment::cached().
+            //   WebKitGTK: WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1. WEBKIT_FORCE_SANDBOX
+            //   only enables the sandbox; any other value of it is ignored with a
+            //   warning (WebKit PR 8591).
+            if (sandboxWorks != true) {
+                append("export GLYCIN_DISABLE_SANDBOX=i-know-the-risks\n")
+                append("export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1\n")
+            }
+            append("cd ").append(home).append(" 2>/dev/null\n")
+            if (xwayland) {
+                append("nohup /usr/bin/Xwayland :1 -noreset >/tmp/zygone-xwayland.log 2>&1 &\n")
+                append("i=0; while [ ! -S /tmp/.X11-unix/X1 ] && [ \$i -lt 100 ]; do sleep 0.1; i=\$((i+1)); done\n")
+                append("export DISPLAY=:1\n")
+            }
+            if (hasDbus) append("exec /usr/bin/dbus-run-session -- ") else append("exec ")
+            append(command)
+            if (plan.args.isNotBlank()) append(" ").append(plan.args)
+            append("\n")
+        }
+        // The starter is its own file so that no "$!" has to survive the trip.
+        val starter = "#!/bin/sh\n" +
+            "nohup /tmp/zygone-desktop.sh >/tmp/zygone-desktop.log 2>&1 &\n" +
+            "echo \$! > /tmp/zygone-desktop.pid\n" +
+            "sleep 1\n" +
+            "cat /tmp/zygone-desktop.pid 2>/dev/null\n" +
+            "kill -0 \$(cat /tmp/zygone-desktop.pid 2>/dev/null) 2>/dev/null && echo alive || echo dead\n"
+
+        val write = Shell.su(
+            "${Ds.BIN} --name='$name' run sh -c '" +
+                "echo ${base64(launcher)} | base64 -d > /tmp/zygone-desktop.sh && " +
+                "echo ${base64(starter)} | base64 -d > /tmp/zygone-start.sh && " +
+                "chmod 755 /tmp/zygone-desktop.sh /tmp/zygone-start.sh && " +
+                "chown $user /tmp/zygone-desktop.sh /tmp/zygone-start.sh 2>/dev/null; " +
+                "chmod 1777 /tmp 2>/dev/null; " +
+                "if [ -r /tmp/zygone-start.sh ]; then echo __WROTE__; fi'",
+            30_000,
+        )
+        if (!write.output.contains("__WROTE__")) {
+            return ShellResult(-1, "the launcher could not be written into the container: ${write.output.take(200)}")
+        }
+        // Readable by the user that will run it, checked as that user rather than
+        // assumed: root's 700 was the "Permission denied" on his phone.
+        val canRun = Shell.su(
+            "${Ds.BIN} --name='$name' ${if (user != "root") "--user=$user " else ""}run 'test -r /tmp/zygone-start.sh && echo yes || echo no'",
+            20_000,
+        ).output.contains("yes")
+        if (!canRun) {
+            return ShellResult(-1, "$user cannot read /tmp/zygone-start.sh, so the desktop was not started")
+        }
+
+        val userArg = if (user != "root") "--user=$user " else ""
+        val run = Shell.su(
+            "${Ds.BIN} --name='$name' ${userArg}run sh /tmp/zygone-start.sh",
+            40_000,
+        )
+        Journal.record(
+            "desktop start for '$name'",
+            if (run.ok) 0 else 1,
+            "sh /tmp/zygone-start.sh as $user: " + run.output.lines().filter { it.isNotBlank() }.joinToString(" | ").take(300),
+        )
+        return run
+    }
+
+    /** The old name, kept so nothing that reads it breaks. */
+    suspend fun aliveImage(name: String): Boolean = alivePid(name)
+
+    /**
+     * Why the desktop died, in its own words: the fatal line if there is one, and
+     * the signal when the log says a child was killed. "No desktop connected" is not
+     * a report anybody can act on.
+     */
+    suspend fun deathReason(name: String): String {
+        val log = logTail(name, 200)
+        if (log.isBlank()) return "it left no log"
+        val lines = log.lines()
+        val fatal = lines.firstOrNull {
+            it.contains("ERROR", ignoreCase = true) && it.contains("assertion", ignoreCase = true)
+        } ?: lines.firstOrNull { it.contains("ERROR", ignoreCase = true) }
+            ?: lines.firstOrNull { it.contains("Bail out", ignoreCase = true) }
+            ?: lines.firstOrNull { it.contains("WARNING", ignoreCase = true) }
+        val signal = lines.firstOrNull { it.contains("killed by signal", ignoreCase = true) }
+            ?: lines.firstOrNull { it.contains("Session terminated", ignoreCase = true) }
+        return listOfNotNull(fatal?.trim(), signal?.trim()).joinToString("\n").ifBlank {
+            lines.lastOrNull { it.isNotBlank() }?.trim().orEmpty()
+        }
+    }
+
+    /** The last lines of the desktop's own log, for a failure that names what it tried. */
+    suspend fun logTail(name: String, lines: Int = 20): String =
+        Shell.su("${Ds.BIN} --name='$name' run 'tail -n $lines /tmp/zygone-desktop.log 2>&1'", 25_000).output
+}

@@ -1,0 +1,12 @@
+Droidspaces (droidspaces-aarch64), shipped in this app as lib/arm64-v8a/libdroidspaces.so
+Copyright (C) 2026 ravindu644 <droidcasts@protonmail.com>
+Licence: GNU General Public License, version 3 (see Droidspaces-GPL-3.0.txt beside this file)
+Upstream: https://github.com/ravindu644/Droidspaces-OSS
+Version shipped: v7.6.0 (release tag v7.6.0, commit 863eed3c)
+Modifications: none. The binary is the upstream arm64 build, unmodified.
+Corresponding source: the upstream repository above at tag v7.6.0, and the release's own
+source tarball droidspaces-v7.6.0-863eed3c.tar.gz from the same release page.
+
+VirGL server (libvirglserver.so and libvirglrenderer.so), shipped from Termux's
+virglrenderer-bin 1.3.0 arm64 build: licences in COPYING-virglrenderer,
+COPYING-libepoxy and COPYING-gl4es beside this file.

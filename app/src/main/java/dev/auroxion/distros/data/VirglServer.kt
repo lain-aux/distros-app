@@ -1,0 +1,330 @@
+package dev.auroxion.distros.data
+
+import android.content.Context
+import java.io.File
+
+/**
+ * The VirGL server, shipped inside the app.
+ *
+ * Droidspaces starts this server from Termux when a container has "Configure VirGL
+ * 3D Acceleration" on, and bridges the socket it listens on into the container.
+ * This app carries the same server so Termux is not a prerequisite:
+ *
+ *   - the binary is virglrenderer's own `virgl_test_server` (Termux's
+ *     virglrenderer-bin 1.3.0, arm64), shipped as libvirglserver.so so Android
+ *     extracts it into the app's native library directory, where a file may be
+ *     executed (a file in the app's data directory may not);
+ *   - it links `libvirglrenderer.so` by name with RUNPATH `$ORIGIN`, so that
+ *     library is shipped beside it and found there;
+ *   - the socket path Droidspaces bridges from is a compile-time constant of its
+ *     own, `/.old_root/data/data/com.termux/files/usr/tmp/.virgl_test`
+ *     (src/android/socket.c and src/include/android/android.h), and the server's
+ *     own compiled-in default is that same path. So the directory is created here,
+ *     by the app, as root, with no Termux present.
+ *
+ * Everything the screens show comes from one read: [State.phase]. There is no
+ * second variable that can disagree with it, which is what made one card say
+ * "running" and "stopped" in the same breath.
+ */
+object VirglServer {
+
+    /** Where Droidspaces looks for the socket, on the host. */
+    const val SOCKET_DIR = "/data/data/com.termux/files/usr/tmp"
+    const val SOCKET = "$SOCKET_DIR/.virgl_test"
+    /** The fallback the app binds when the Termux path cannot take a socket. */
+    const val FALLBACK = "/data/local/tmp/distros-virgl/.virgl_test"
+
+    private const val LIB = "libvirglserver.so"
+    private const val LOG = "/data/local/tmp/distros-virgl.log"
+    private const val FALLBACK_LOG = "/data/local/tmp/distros-virgl-fallback.log"
+    // The bracket keeps the pattern from matching the shell command that carries
+    // it, which is the classic way a pgrep finds itself.
+    private const val MATCH = "libvirglserver[.]so"
+    private const val TERMUX_MATCH = "virgl_test_server_android"
+
+    /** The one value the card is rendered from. */
+    enum class Phase { Missing, NotRunning, Starting, Listening, NoSocket, Failed }
+
+    data class State(
+        val phase: Phase = Phase.NotRunning,
+        val pid: String = "",
+        val ours: Boolean = false,
+        val termux: Boolean = false,
+        val socket: Boolean = false,
+        /** Where the socket the app made is, when it had to move it. */
+        val socketAt: String = SOCKET,
+        val log: String = "",
+    ) {
+        val running: Boolean get() = phase == Phase.Listening || phase == Phase.NoSocket
+        val canStart: Boolean get() = phase == Phase.NotRunning || phase == Phase.NoSocket || phase == Phase.Failed
+        val canStop: Boolean get() = phase == Phase.Listening || phase == Phase.NoSocket
+
+        val line: String
+            get() = when (phase) {
+                Phase.Missing -> "Not in this install: $LIB is missing from the app's library directory"
+                Phase.NotRunning -> "Not running. It starts by itself when a launch needs it"
+                Phase.Starting -> "Starting…"
+                Phase.Listening ->
+                    if (socketAt == SOCKET) "Listening on $SOCKET${if (pid.isNotBlank()) " (pid $pid)" else ""}"
+                    else "Listening on $socketAt, linked to the path Droidspaces reads"
+                Phase.NoSocket -> if (termux)
+                    "Termux's server is running (pid $pid) but nothing is listening on $SOCKET"
+                else
+                    "Running (pid ${pid.ifBlank { "unknown" }}) but nothing is listening on $SOCKET"
+                Phase.Failed -> "It did not come up"
+            }
+
+        /** The second line, when the phase has something more to say. */
+        val detail: String
+            get() = when (phase) {
+                Phase.Missing -> "The app ships it as a native library; a build without the arm64 library cannot run it."
+                Phase.NotRunning -> "Droidspaces reads $SOCKET when it starts a container, so the app starts this first."
+                Phase.Starting -> ""
+                Phase.Listening -> "Droidspaces bridges it into the container at /tmp/.virgl_test when the container starts."
+                Phase.NoSocket -> "Its own output is below. A server that cannot bind the socket leaves the desktop on software rendering."
+                Phase.Failed -> "Its own output is below."
+            }
+    }
+
+    /** The last failure this app saw, so a read after a failed start still says
+     * Failed rather than pretending nothing happened. */
+    @Volatile
+    private var lastFailure: String? = null
+    @Volatile
+    private var lastLog: String = ""
+
+    fun binaryPath(context: Context): String =
+        File(context.applicationInfo.nativeLibraryDir, LIB).absolutePath
+
+    /**
+     * Puts the bundled server where Droidspaces looks for it.
+     *
+     * Droidspaces does not only want a socket: it checks the Termux binary path
+     * itself first and prints "VirGL: server binary not found at
+     * /data/data/com.termux/files/usr/bin/virgl_test_server_android - skipping
+     * start", then checks the socket and skips the bridge. A symlink from that path
+     * to the app's own library satisfies the first check, and the server keeps its
+     * compiled-in socket path, so the second one follows.
+     *
+     * A real Termux binary already there is left alone: it is not this app's to
+     * replace. Returns null when the path is in place, or what went wrong.
+     */
+    suspend fun installAtTermuxPath(context: Context): String? {
+        val bin = binaryPath(context)
+        val link = "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
+        val r = Shell.su(
+            "mkdir -p '${link.substringBeforeLast('/')}' '$SOCKET_DIR' && chmod 0777 '$SOCKET_DIR' && " +
+                "if [ -e '$link' ] && [ ! -L '$link' ]; then echo __TERMUX_BINARY__; " +
+                "else ln -sfn '$bin' '$link' && echo __LINKED__; fi; " +
+                "if [ -x '$link' ]; then echo __EXEC__; fi",
+            25_000,
+        )
+        val out = r.output
+        if (!out.contains("__EXEC__")) {
+            Journal.record("VirGL server could not be placed at the Termux path", 1, out.take(300))
+            return "The server could not be placed at $link: ${out.take(200)}"
+        }
+        if (out.contains("__TERMUX_BINARY__")) {
+            Journal.record("VirGL: a Termux binary is already at the path", 0, "left as it is")
+            return null
+        }
+        Journal.record("VirGL server linked into the Termux path", 0, "$link -> $bin")
+        return null
+    }
+
+    /** One root shell for the whole answer. */
+    suspend fun state(context: Context): State {
+        val bin = binaryPath(context)
+        val script = "if [ -x '$bin' ]; then echo __BIN__yes; else echo __BIN__no; fi; " +
+            "p=\$(pgrep -f '$MATCH' 2>/dev/null | head -n 1); if [ -n \"\$p\" ]; then echo __OURS__\$p; fi; " +
+            "t=\$(pgrep -f '$TERMUX_MATCH' 2>/dev/null | head -n 1); if [ -n \"\$t\" ]; then echo __TERMUX__\$t; fi; " +
+            "e=\$(readlink /proc/\$t/exe 2>/dev/null); if [ -n \"\$e\" ]; then echo __TEXE__\$e; fi; " +
+            "if [ -S '$SOCKET' ]; then echo __SOCK__yes; else echo __SOCK__no; fi; " +
+            "if [ -L '$SOCKET' ]; then echo __LINK__\$(readlink '$SOCKET'); fi; " +
+            "if [ -S '$FALLBACK' ]; then echo __FB__yes; fi"
+        val r = Shell.su(script, 20_000)
+        var present = false
+        var ours = ""
+        var termux = ""
+        var socket = false
+        var link = ""
+        var termuxExe = ""
+        var fallback = false
+        r.output.lines().forEach { raw ->
+            val line = raw.trim()
+            when {
+                line.startsWith("__BIN__") -> present = line.removePrefix("__BIN__").startsWith("yes")
+                line.startsWith("__OURS__") -> ours = line.removePrefix("__OURS__")
+                line.startsWith("__TERMUX__") -> termux = line.removePrefix("__TERMUX__")
+                line.startsWith("__SOCK__") -> socket = line.removePrefix("__SOCK__").startsWith("yes")
+                line.startsWith("__LINK__") -> link = line.removePrefix("__LINK__")
+                line.startsWith("__TEXE__") -> termuxExe = line.removePrefix("__TEXE__")
+                line.startsWith("__FB__") -> fallback = true
+            }
+        }
+        // The path our server is started from is the Termux one (a link to our own
+        // library), so the process name matches both patterns. The executable it
+        // really is decides which it is.
+        val ourLib = binaryPath(context)
+        val termuxIsOurs = termux.isNotBlank() && (
+            termuxExe == ourLib ||
+                termuxExe == "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
+            )
+        val running = ours.isNotBlank() || termux.isNotBlank()
+        val phase = when {
+            !present -> Phase.Missing
+            socket -> Phase.Listening
+            running -> Phase.NoSocket
+            lastFailure != null -> Phase.Failed
+            else -> Phase.NotRunning
+        }
+        return State(
+            phase = phase,
+            pid = ours.ifBlank { termux },
+            ours = ours.isNotBlank() || termuxIsOurs,
+            termux = termux.isNotBlank() && !termuxIsOurs,
+            socket = socket,
+            socketAt = when {
+                socket && link.isNotBlank() -> link
+                socket -> SOCKET
+                fallback -> FALLBACK
+                else -> SOCKET
+            },
+            log = when {
+                phase == Phase.Failed || phase == Phase.NoSocket -> lastLog.ifBlank { logTail() }
+                else -> ""
+            },
+        )
+    }
+
+    /**
+     * The server's own words, and nothing else. The two logs are read together and
+     * separated here rather than by a marker in the output: a marker that reaches a
+     * screen is a bug, and it did reach one.
+     */
+    private suspend fun logTail(): String {
+        val out = Shell.su(
+            "echo __A__; tail -n 20 $LOG 2>/dev/null; echo __B__; tail -n 12 $FALLBACK_LOG 2>/dev/null",
+            15_000,
+        ).output
+        val first = out.substringAfter("__A__", "").substringBefore("__B__").trim()
+        val second = out.substringAfter("__B__", "").trim()
+        return listOf(first, second).filter { it.isNotBlank() }
+            .joinToString("\n")
+            .lines().filterNot { it.contains("__") }.joinToString("\n").trim()
+    }
+
+    /**
+     * Starts the server if nothing is serving, and waits a bounded time for the
+     * socket Droidspaces will look for. Two attempts, because there are two things
+     * that can stop a bind: the server refusing the path, and the Termux directory
+     * refusing the socket. The second attempt binds somewhere root certainly can,
+     * and links the path Droidspaces reads to it.
+     *
+     * The answer is always a [State]: the same value the card renders, so nothing
+     * can say "running" in one line and "stopped" in the next.
+     */
+    suspend fun ensureRunning(context: Context, waitMs: Int = 8_000): State {
+        val now = state(context)
+        if (now.phase == Phase.Listening) return now
+        if (now.termux) {
+            // Only a server we did not start is left alone; one of ours that did not
+            // bind goes on to the fallback below instead of stopping here.
+            lastFailure = "Termux's VirGL server is running but its socket is not at $SOCKET"
+            return now.copy(phase = Phase.NoSocket, log = now.log.ifBlank { logTail() })
+        }
+        if (now.phase == Phase.Missing) return now
+
+        // Start it the way Droidspaces would, from the path Droidspaces starts it
+        // from, when the link is in place: one program, one path, one process.
+        val link = "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
+        val linked = Shell.su("test -x '$link' && echo yes || echo no", 15_000).output.contains("yes")
+        val bin = if (linked) link else binaryPath(context)
+        val libDir = File(binaryPath(context)).parent ?: ""
+        val tries = (waitMs / 200).coerceAtLeast(1)
+
+        // First attempt: no flag at all, so the server uses its own compiled-in
+        // default, which is the path Droidspaces reads. Nothing to get wrong.
+        val first = Shell.su(
+            "mkdir -p '$SOCKET_DIR' && chmod 0777 '$SOCKET_DIR' && " +
+                "cd '$libDir' && LD_LIBRARY_PATH='$libDir' nohup '$bin' >$LOG 2>&1 & " +
+                "i=0; while [ ! -S '$SOCKET' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
+                "if [ -S '$SOCKET' ]; then echo __SOCK__yes; else echo __SOCK__no; fi; " +
+                "tail -n 12 $LOG 2>/dev/null",
+            waitMs.toLong() + 20_000,
+        )
+        if (first.output.contains("__SOCK__yes")) {
+            lastFailure = null
+            lastLog = ""
+            Journal.record("VirGL server listening on $SOCKET", 0, first.output.lines().lastOrNull().orEmpty())
+            return state(context)
+        }
+
+        // Second attempt: bind where root certainly can, then link the path
+        // Droidspaces stats. A symlink is followed by stat and by bind-mount, so the
+        // bridge lands on the real socket.
+        val fallbackDir = FALLBACK.substringBeforeLast('/')
+        val second = Shell.su(
+            "mkdir -p '$fallbackDir' && chmod 0777 '$fallbackDir' && rm -f '$FALLBACK' && " +
+                "cd '$libDir' && LD_LIBRARY_PATH='$libDir' nohup '$bin' --socket-path '$FALLBACK' >$FALLBACK_LOG 2>&1 & " +
+                "i=0; while [ ! -S '$FALLBACK' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
+                "if [ -S '$FALLBACK' ]; then mkdir -p '$SOCKET_DIR' && ln -sfn '$FALLBACK' '$SOCKET' && " +
+                "if [ -S '$SOCKET' ]; then echo __LINKED__yes; else echo __LINKED__no; fi; " +
+                "else echo __LINKED__no; fi; " +
+                "tail -n 12 $FALLBACK_LOG 2>/dev/null",
+            waitMs.toLong() + 20_000,
+        )
+        if (second.output.contains("__LINKED__yes")) {
+            lastFailure = null
+            lastLog = ""
+            Journal.record(
+                "VirGL server listening on $FALLBACK, linked from $SOCKET",
+                0,
+                "the Termux directory would not take a socket; the path Droidspaces reads is a link to it",
+            )
+            return state(context)
+        }
+
+        // Nothing came up. Keep both logs: the second attempt's output is the one
+        // that says why the fallback failed, the first says why the primary did.
+        lastLog = (
+            "first attempt, no flags:\n" + first.output.lines().filterNot { it.startsWith("__") }.joinToString("\n").trim() +
+                "\n\nsecond attempt, --socket-path $FALLBACK:\n" +
+                second.output.lines().filterNot { it.startsWith("__") }.joinToString("\n").trim()
+            ).trim()
+        val failure = lastLog.ifBlank { "the server printed nothing" }
+        lastFailure = failure
+        Journal.record("VirGL server did not open a socket", 1, failure.take(500))
+        return state(context).copy(phase = Phase.Failed, log = lastLog)
+    }
+
+    /** One shell, for the refresh path: stops the app's server if it is up. The
+     * pattern only matches this app's own binary, so a Termux-started server is
+     * never touched. */
+    suspend fun stopIfRunning(): Boolean {
+        val r = Shell.su(
+            "if pgrep -f '$MATCH' >/dev/null 2>&1; then pkill -f '$MATCH' 2>/dev/null; echo stopped; else echo none; fi",
+            15_000,
+        )
+        val stopped = r.output.contains("stopped")
+        if (stopped) Journal.record("VirGL server stopped: nothing was running any more", 0, "no container was up")
+        return stopped
+    }
+
+    /** Stops the server this app started, and clears the link it made. */
+    suspend fun stop(context: Context): State {
+        val before = state(context)
+        if (before.termux && !before.ours) return before
+        Shell.su(
+            "pkill -f '$MATCH' 2>/dev/null; i=0; while pgrep -f '$MATCH' >/dev/null 2>&1 && [ \$i -lt 25 ]; do sleep 0.2; i=\$((i+1)); done; " +
+                "if [ -L '$SOCKET' ]; then rm -f '$SOCKET'; fi; " +
+                "if [ -S '$FALLBACK' ]; then rm -f '$FALLBACK'; fi",
+            20_000,
+        )
+        lastFailure = null
+        lastLog = ""
+        val after = state(context)
+        Journal.record("VirGL server stopped", 0, after.line)
+        return after
+    }
+}

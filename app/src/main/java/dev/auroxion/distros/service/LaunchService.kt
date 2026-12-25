@@ -1,0 +1,1221 @@
+package dev.auroxion.distros.service
+
+import dev.auroxion.distros.data.FailurePanel
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import dev.auroxion.distros.DistrosApp
+import dev.auroxion.distros.MainActivity
+import dev.auroxion.distros.R
+import dev.auroxion.distros.data.DesktopInstall
+import dev.auroxion.distros.data.DesktopSupport
+import dev.auroxion.distros.data.DesktopLauncher
+import dev.auroxion.distros.data.DistroLook
+import dev.auroxion.distros.data.Ds
+import dev.auroxion.distros.data.Journal
+import dev.auroxion.distros.data.LaunchStage
+import dev.auroxion.distros.data.LaunchState
+import dev.auroxion.distros.data.Reasons
+import dev.auroxion.distros.data.Registry
+import dev.auroxion.distros.data.SessionLog
+import dev.auroxion.distros.data.ShowNotice
+import dev.auroxion.distros.data.Shell
+import dev.auroxion.distros.data.Zy
+import dev.auroxion.distros.data.ZygoneManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * The launch switch.
+ *
+ * The container reaches the screen only through zygone's folder: Droidspaces
+ * binds /data/local/zygone/guest to /run/zygone inside it, and zygone's own
+ * takeover does exactly that with `-B`, keeping the bind in the container's
+ * settings (src/target/container.c). A container started without that bind has
+ * no /run/zygone, so its desktop can never connect, and `zygone show` answers
+ * "no desktop is waiting" however long you wait.
+ *
+ * The other half of that lesson, from the same phone: zygone's daemon creates
+ * wayland-0 when it starts, before any compositor connects. So the socket
+ * existing inside the container proves nothing about the desktop. The only
+ * honest readiness signal is `zygone show` succeeding, which is why the wait
+ * polls it instead of testing the socket.
+ */
+class LaunchService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var job: Job? = null
+    /** The desktop install, kept so it can be stopped from the screen. */
+    private var installJob: Job? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        DistrosApp.createChannels(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_SHOW -> {
+                val name = intent.getStringExtra(EXTRA_NAME).orEmpty()
+                scope.launch {
+                    val status = Zy.status()
+                    if (!status.daemonRunning) {
+                        // The daemon is what is missing, not necessarily the distro.
+                        val line = noDesktopLine(name, ShowNotice.Why.ZygoneStopped)
+                        Registry.say(line, launchName = name.ifBlank { null })
+                        notify(buildNotification(name.ifBlank { "Desktop" }, line, showActions = true))
+                        return@launch
+                    }
+                    val before = runCatching { Zy.shownCount() }.getOrDefault(0)
+                    val r = Zy.showDesktop()
+                    val answer = r.output.lines().firstOrNull { it.isNotBlank() }.orEmpty()
+                    val shown = answer.contains("shown", ignoreCase = true) ||
+                        answer.contains("a takeover runs already")
+                    val broughtBack = runCatching { Zy.shownCount() }.getOrDefault(before) > before
+                    when {
+                        shown -> {
+                            val said = Zy.describeShow(answer)
+                            Registry.say(said)
+                            notify(buildNotification(name.ifBlank { "Desktop" }, said, showActions = true))
+                        }
+                        // Nothing to bring back: say which state that is, and carry
+                        // the launch in the notice so the fix is on the snackbar.
+                        else -> {
+                            val line = noDesktopLine(
+                                name,
+                                if (answer.isBlank()) ShowNotice.Why.Silent else ShowNotice.why(answer),
+                            )
+                            Registry.say(line, launchName = name.ifBlank { null })
+                            notify(buildNotification(name.ifBlank { "Desktop" }, line, showActions = true))
+                        }
+                    }
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_OPEN -> {
+                val name = intent.getStringExtra(EXTRA_NAME).orEmpty()
+                val replaceDesktop = intent.getBooleanExtra(EXTRA_REPLACE_DESKTOP, false)
+                if (name.isBlank()) return START_NOT_STICKY
+                scope.launch {
+                    // Coming back to a desktop is `zygone show` and nothing else.
+                    // zygone answers "shown" (exit 0) when one is on screen,
+                    // "no desktop is waiting" or "the desktop has no window yet"
+                    // (exit 1) when there is nothing to come back to. A daemon that
+                    // is not running at all is the only case that needs a launch.
+                    val status = Zy.status()
+                    // One rule for show-versus-launch, shared with the screens: a
+                    // live guest means show, and nothing else does.
+                    val liveGuest = status.daemonRunning &&
+                        runCatching { Ds.guestLive(name, true) }.getOrDefault(false) == true
+                    if (status.daemonRunning && liveGuest) {
+                        val answers = Zy.showAnswers()
+                        val before = runCatching { Zy.logTailLines(6) }.getOrDefault(emptyList())
+                        val r = Zy.showDesktop()
+                        val answer = r.output.lines().firstOrNull { it.isNotBlank() }.orEmpty()
+                        // The 1.1.0 shape prints nothing at all from show, so its own
+                        // log is the only evidence: "showing the guest again" is what
+                        // it writes when it brings a hidden desktop back.
+                        if (!answers) delay(1_500)
+                        val after = runCatching { Zy.logTailLines(6) }.getOrDefault(emptyList())
+                        val broughtBack = (after - before.toSet()).any { it.contains("showing the guest") }
+                        val shown = if (answers) {
+                            answer.contains("shown", ignoreCase = true) || answer.contains("a takeover runs already")
+                        } else {
+                            broughtBack
+                        }
+                        if (shown) DesktopSupport.markPresent(name)
+                        val said = when {
+                            answers && answer.isNotBlank() -> Zy.describeShow(answer)
+                            answers -> "gave no answer at all, which its source cannot do: its log is the next thing to read"
+                            broughtBack -> "brought the desktop back"
+                            else -> "took the request and printed nothing; its log shows no desktop brought back"
+                        }
+                        // The reason there is nothing to come back to, built from the
+                        // state the app can see: a distro that is running is never
+                        // told to start, because the card beside this says it runs.
+                        val noDesktop = if (shown) "" else noDesktopLine(
+                            name,
+                            if (answers && answer.isNotBlank()) ShowNotice.why(answer) else ShowNotice.Why.Silent,
+                        )
+                        // Not a launch: this only says what zygone answered. The
+                        // launch screen's stages are left untouched, so nothing can be
+                        // ticked for work that never ran.
+                        if (shown) Registry.say(said) else Registry.say(noDesktop, launchName = name)
+                        Registry.launch(
+                            LaunchState(
+                                name,
+                                LaunchStage.Show,
+                                "zygone: $said",
+                                failure = if (shown) null else
+                                    "$noDesktop\n\nNothing was started: switching to a desktop only asks zygone to show one.",
+                                finished = true,
+                                completed = if (shown) LaunchStage.entries.toSet() else emptySet(),
+                            )
+                        )
+                        notify(
+                            buildNotification(
+                                name,
+                                if (shown) "The desktop is back" else "zygone: $said",
+                                showActions = true,
+                            )
+                        )
+                        return@launch
+                    }
+                    // No daemon at all: this really is a launch, and it says so
+                    // where the user is looking, and in the notification.
+                    Registry.say("zygone is not running, so there is nothing to bring back. Starting the distro instead.")
+                    notify(buildNotification(name, "No zygone daemon is running, so this is a full launch", showActions = false))
+                    startService(
+                        Intent(this@LaunchService, LaunchService::class.java)
+                            .setAction(ACTION_START)
+                            .putExtra(EXTRA_NAME, name)
+                            .putExtra(EXTRA_REPLACE_DESKTOP, replaceDesktop)
+                    )
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_INSTALL_DESKTOP -> {
+                val name = intent.getStringExtra(EXTRA_NAME).orEmpty()
+                if (name.isBlank()) return START_NOT_STICKY
+                // Never twice at once for one container.
+                if (Registry.deskInstallRunning(name)) return START_NOT_STICKY
+                installJob = scope.launch { installDesktop(name) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_CANCEL_INSTALL -> {
+                val name = intent.getStringExtra(EXTRA_NAME).orEmpty()
+                installJob?.cancel()
+                installJob = null
+                if (name.isNotBlank()) {
+                    Registry.deskInstall(
+                        Registry.DeskInstall(
+                            name = name,
+                            stage = "Stopped",
+                            running = false,
+                            finished = true,
+                            failure = "The install was stopped. Whatever it had already put in the container stays there; " +
+                                "running it again continues from that point.",
+                        )
+                    )
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_STOP_CONTAINER -> {
+                val name = intent.getStringExtra(EXTRA_NAME).orEmpty()
+                scope.launch {
+                    if (name.isNotBlank()) Ds.stop(name)
+                    Zy.stop()
+                    // No launch record for a stop: nothing launched. The screens read
+                    // the running state from Droidspaces on their next tick.
+                    if (name.isNotBlank()) Registry.clearLaunch(name)
+                    notify(buildNotification(name.ifBlank { "Container" }, "Stopped", showActions = false))
+                }
+                return START_NOT_STICKY
+            }
+        }
+
+        val name = intent?.getStringExtra(EXTRA_NAME) ?: return START_NOT_STICKY
+        val replaceDesktop = intent.getBooleanExtra(EXTRA_REPLACE_DESKTOP, false)
+
+        startForeground(NOTIFICATION_ID, buildNotification(name, "Starting", showActions = false))
+
+        job = scope.launch {
+            try {
+                // 1. Preflight. Each miss is named, not folded into "failed".
+                Journal.clear()
+                // First line of the journal: which container this launch is for, and
+                // which button asked for it. A wrong target has to be visible here
+                // before any command runs.
+                Journal.record(
+                    "launch requested for '$name' from ${intent.getStringExtra(EXTRA_ORIGIN) ?: "unknown"}",
+                    0,
+                    "",
+                )
+                Registry.launch(LaunchState(name, LaunchStage.Preflight, "Checking root, Droidspaces and the container"))
+                notify(buildNotification(name, "Preflight", showActions = false))
+
+                if (!Shell.hasRoot()) {
+                    return@launch failed(name, "No root. zygone and Droidspaces both need a root shell.")
+                }
+                if (!Ds.present()) {
+                    return@launch failed(name, "The Droidspaces backend is not at ${Ds.BIN}.")
+                }
+                // Whether a container exists is Droidspaces' answer, never a file of
+                // ours to read: a container can exist without a container.config, and
+                // Droidspaces still starts it. Its own start is the test, and its own
+                // refusal is the only reason to stop.
+                // Networking is Droidspaces' own: the app passes its documented
+                // --net=nat on start and rewrites nothing. See Ds.netnsIsHost.
+                val netNote = ""
+
+                // 2. Clear the last session: every launch starts from a clean state
+                // rather than inheriting a daemon left behind by an earlier attempt.
+                Registry.launch(LaunchState(name, LaunchStage.Clear, "Stopping zygone, so this launch starts from a clean state"))
+                notify(buildNotification(name, "Clearing the last session", showActions = false))
+                Zy.stop()
+                var cleared = Zy.status()
+                var waited = 0
+                while (cleared.daemonRunning && waited < 10) {
+                    delay(500)
+                    cleared = Zy.status()
+                    waited++
+                }
+                if (cleared.daemonRunning) {
+                    return@launch failed(name, "The previous zygone session would not stop, so this launch would inherit it: ${cleared.text.take(160)}")
+                }
+
+                Registry.complete(name, LaunchStage.Clear)
+
+                // 3. zygone is this app's to install, so a first launch does it here,
+                // as a stage the screen shows rather than a silent download.
+                if (!Zy.present()) {
+                    Registry.launch(LaunchState(name, LaunchStage.Zygone, "zygone is not installed yet; fetching its release"))
+                    notify(buildNotification(name, "Installing zygone", showActions = false))
+                    val release = runCatching { ZygoneManager.latestRelease() }.getOrElse { failure ->
+                        return@launch failed(name, "zygone is missing and its release could not be read. ${Reasons.describe(failure)}")
+                    }
+                    val result = ZygoneManager.installOrUpdate(release, cacheDir) { stage ->
+                        Registry.launch(LaunchState(name, LaunchStage.Zygone, stage))
+                        notify(buildNotification(name, stage, showActions = false))
+                    }
+                    if (result.version == null || result.error != null) {
+                        return@launch failed(name, result.error ?: "zygone could not be installed.")
+                    }
+                    Registry.launch(LaunchState(name, LaunchStage.Zygone, "zygone ${result.version} is installed"))
+                }
+
+                // 4. Which zygone this is. The owner's own sequence is `zygone stop`,
+                // `zygone start -n NAME`, then the distro's `desktop` command, and the
+                // zygone on his phone answers `start`. The release the app installs
+                // does not. So the verb list is read from the binary that is there and
+                // the launch follows whichever path it offers: nothing is assumed.
+                Registry.launch(LaunchState(name, LaunchStage.Daemon, "Reading what this zygone can do"))
+                notify(buildNotification(name, "Reading zygone's verbs", showActions = false))
+                val caps = runCatching { Zy.capabilities() }.getOrNull()
+                val useStart = caps?.hasStart == true
+                var status = Zy.status()
+
+                // Graphics: resolved from what this phone reports and what
+                // Droidspaces has switched on for this container, then put on the
+                // compositor's own environment by DesktopLauncher.start.
+                val graphicsAsked = dev.auroxion.distros.data.Graphics.of(
+                    dev.auroxion.distros.data.SafePrefs.string(getSharedPreferences("distros", 0), "graphics_$name")
+                )
+                val gHost = runCatching { dev.auroxion.distros.data.Graphics.host() }
+                    .getOrDefault(dev.auroxion.distros.data.Graphics.Host())
+                val gToggles = dev.auroxion.distros.data.Graphics.toggles(
+                    runCatching { Ds.config(name) }.getOrDefault(emptyMap())
+                )
+                var graphics = dev.auroxion.distros.data.Graphics.resolve(graphicsAsked, gHost, gToggles)
+                // Attach mode uses the container exactly as it is: its config is not
+                // ours to change in that mode, so the VirGL key is left alone.
+                val attachOnly = (
+                    dev.auroxion.distros.data.SafePrefs.string(
+                        getSharedPreferences("distros", 0), "launch_mode_$name",
+                    ) ?: "start"
+                    ) == "attach"
+                // Droidspaces reads enable_virgl when it starts the container, so it
+                // is set before the start, not after: the app flips that one
+                // documented key itself and reads the file back.
+                var virglNote = ""
+                if (!attachOnly && graphics.needsDroidspacesVirgl && graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                    // Written now, before anything starts the container: Droidspaces
+                    // reads the key at start. It is written even when a container is
+                    // already up, because this launch starts or restarts it; the
+                    // socket check after the desktop says whether it really took.
+                    val error = dev.auroxion.distros.data.Graphics.setVirgl(name, true, requireStopped = false)
+                    virglNote = if (error == null)
+                        "Droidspaces' VirGL was off for this container; the app turned it on and the config reads back enable_virgl=true."
+                    else
+                        "Droidspaces' VirGL could not be turned on ($error), so this launch draws in software."
+                    if (error != null) {
+                        Journal.record("VirGL needed for '$name' but not enabled", 1, error)
+                    }
+                }
+                // The server has to be listening before Droidspaces starts the
+                // container: it looks for the socket at setup time. It ships with the
+                // app, so this does not depend on Termux at all. When it cannot come
+                // up, the launch draws in software instead of handing the compositor
+                // a virpipe that has nothing behind it: that is what killed the
+                // desktop before it could connect to zygone.
+                // The server goes where Droidspaces looks for it on every launch,
+                // not only when this launch resolved to VirGL: a stored Software
+                // choice must not leave Droidspaces unable to start VirGL at all, and
+                // the note has to show the path was really there before the start.
+                var serverNote = ""
+                val placed = runCatching {
+                    dev.auroxion.distros.data.VirglServer.installAtTermuxPath(applicationContext)
+                }.getOrElse { it.message ?: "it could not be placed" }
+                val inPlace = runCatching {
+                    Shell.su(
+                        "test -x /data/data/com.termux/files/usr/bin/virgl_test_server_android && echo yes || echo no",
+                        15_000,
+                    ).output.contains("yes")
+                }.getOrDefault(false)
+                serverNote = if (inPlace)
+                    "VirGL server binary: in place at the path Droidspaces starts it from" +
+                        (if (placed != null) " ($placed)" else "")
+                else "VirGL server binary: NOT at the path Droidspaces starts it from (${placed ?: "unknown why"})"
+                Journal.record(
+                    "virgl server for '$name'",
+                    if (inPlace) 0 else 1,
+                    serverNote,
+                )
+                Journal.record(
+                    "graphics for '$name': asked ${graphics.asked.label}, using ${graphics.resolved.label}",
+                    if (graphics.fellBack) 1 else 0,
+                    graphics.why + " · phone: " + gHost.summary +
+                        " · termux: " + dev.auroxion.distros.data.Graphics.termuxLine(gHost) +
+                        if (graphics.env.isEmpty()) "" else " · " + graphics.env.joinToString(" ") { "${it.first}=${it.second}" },
+                )
+                // Everything below that touches a container goes through droidspacesd
+                // when one is serving, and droidspacesd runs it in its own SELinux
+                // domain. Without it the CLI does the work in this shell's domain and
+                // the container comes up without a network namespace of its own.
+                val dsMode = dev.auroxion.distros.data.DsSource.of(
+                    dev.auroxion.distros.data.SafePrefs.string(getSharedPreferences("distros", 0), "ds_source")
+                )
+                val dsDir = dev.auroxion.distros.data.SafePrefs.string(getSharedPreferences("distros", 0), "ds_dir")
+                    ?: dev.auroxion.distros.data.DsSource.DEFAULT_DIR
+                // One binary, one daemon: if the serving daemon is a different
+                // binary, this launch moves it onto the selected one first, and
+                // refuses rather than guessing if that does not work.
+                val daemonError = runCatching {
+                    dev.auroxion.distros.data.DsSource.ensureServing(applicationContext, dsMode, dsDir)
+                }.getOrElse { it.message ?: "the daemon could not be checked" }
+                if (daemonError != null) {
+                    Journal.record("droidspaces source refused for '$name'", 1, daemonError)
+                    return@launch failed(name, LaunchStage.Preflight, daemonError)
+                }
+                val dsState = runCatching {
+                    dev.auroxion.distros.data.DsSource.state(applicationContext, dsMode, dsDir)
+                }.getOrNull()
+                val daemonNote = "droidspaces: ${dev.auroxion.distros.data.DsSource.pathFor(dsMode, dsDir)} is serving" +
+                    (dsState?.let { " (pid ${it.servingPid}, context ${it.servingContext.ifBlank { "unknown" }})" } ?: "")
+                Journal.record("droidspaces daemon before starting '$name'", 0, daemonNote)
+
+                if (useStart) {
+                    Registry.launch(
+                        LaunchState(name, LaunchStage.Daemon, "zygone start brings its own daemon up; ${caps!!.summary}")
+                    )
+                } else {
+                    Registry.launch(LaunchState(name, LaunchStage.Daemon, "No start verb here (${caps?.summary ?: "help did not answer"}); daemon it is"))
+                    notify(buildNotification(name, "Daemon", showActions = false))
+                    if (!status.daemonRunning) {
+                        Zy.startDaemon()
+                        delay(700)
+                        status = Zy.status()
+                    }
+                    if (!status.daemonRunning) {
+                        return@launch failed(name, LaunchStage.Daemon, "zygone's daemon is not answering: ${status.text.take(160)}")
+                    }
+                    // The host side of the bind: the socket the guest has to reach.
+                    Shell.su("ls -la ${Zy.GUEST}", 15_000)
+                }
+
+                Registry.complete(name, LaunchStage.Daemon)
+
+                // Where this session starts in zygone's log. Everything the app shows
+                // or copies from that log starts here, so a line from an earlier
+                // launch cannot be read as something this one did. Taken before
+                // anything is started or shown.
+                SessionLog.begin(name, runCatching { Zy.logSize() }.getOrDefault(0L))
+
+                // 5. Start. With a start verb, zygone starts the container itself, with
+                // its folder bound in, exactly as he runs it by hand. Without one, the
+                // app starts it with -B and never uses `takeover -n`, which would stop
+                // and restart the container and stop it again when the takeover ends.
+                val prefs = getSharedPreferences("distros", 0)
+                val takeoverWanted = intent.getBooleanExtra(EXTRA_REPLACE_DESKTOP, dev.auroxion.distros.data.SafePrefs.bool(prefs, "replace_desktop", false))
+                Journal.record(
+                    "replace the desktop: " + (if (takeoverWanted) "on" else "off") + ", " +
+                        (intent.getStringExtra(EXTRA_REPLACE_FROM) ?: "from the launch request"),
+                    0,
+                    "",
+                )
+                var startedByZygone = false
+                if (useStart) {
+                    if (!takeoverWanted) {
+                        // No -t: the guest is shown with Android still up, and -n names a
+                        // container that has to be running already, so the app starts it.
+                        val config = runCatching { Ds.config(name) }.getOrDefault(emptyMap())
+                        val hasZygoneBind = config["bind_mounts"]?.contains("/run/zygone") == true
+                        if (!Ds.isRunning(name)) {
+                            Registry.launch(
+                                LaunchState(
+                                    name,
+                                    LaunchStage.Start,
+                                    if (hasZygoneBind) "Starting the container" else "Starting it with zygone's folder bound at /run/zygone",
+                                )
+                            )
+                            notify(buildNotification(name, "Starting the container", showActions = false))
+                            val r = Ds.startWithZygoneBind(name)
+                            if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
+                        } else {
+                            Registry.launch(LaunchState(name, LaunchStage.Start, "Already running, with zygone's folder bound in"))
+                        }
+                    }
+                    Registry.launch(
+                        LaunchState(
+                            name,
+                            LaunchStage.Start,
+                            if (takeoverWanted) "zygone start -n $name -t: it boots the container itself and waits for the guest"
+                            else "zygone start -n $name: Android stays up",
+                        )
+                    )
+                    notify(buildNotification(name, "Starting $name with zygone", showActions = false))
+                    val r = Zy.startGuest(name, takeover = takeoverWanted)
+                    if (!r.ok) {
+                        return@launch failed(name, LaunchStage.Start, "zygone start did not run: ${r.output.take(300)}")
+                    }
+                    startedByZygone = true
+                    var up = 0
+                    while (up < 60 && !Ds.isRunning(name)) {
+                        delay(1_000)
+                        up++
+                    }
+                    if (!Ds.isRunning(name)) {
+                        return@launch failed(
+                            name,
+                            LaunchStage.Start,
+                            "zygone start did not bring $name up within 60 seconds.\n\nzygone's own words:\n" +
+                                Zy.startLog().take(600),
+                        )
+                    }
+                    val stayedUp = stayedUp(name)
+                    if (stayedUp != null) return@launch failed(name, LaunchStage.Start, stayedUp)
+                } else {
+                    val config = runCatching { Ds.config(name) }.getOrDefault(emptyMap())
+                    val hasZygoneBind = config["bind_mounts"]?.contains("/run/zygone") == true
+                    val running = Ds.isRunning(name)
+                    when {
+                        // Attach is not a second way of starting the same thing: it
+                        // changes nothing and can only use what is already there.
+                        attachOnly && !running -> return@launch failed(
+                            name,
+                            LaunchStage.Start,
+                            "$name is set to attach to a container that is already running, and it is not running. " +
+                                "Choose Start the container to bring it up, which also applies this sheet's settings.",
+                        )
+                        attachOnly && !hasZygoneBind -> return@launch failed(
+                            name,
+                            LaunchStage.Start,
+                            "$name is running without zygone's folder bound at /run/zygone, so there is no socket to attach to. " +
+                                "Attaching cannot add it: the bind is fixed when the container starts. " +
+                                "Start the container from here instead, which restarts it once with the bind.",
+                        )
+                        attachOnly -> Registry.launch(
+                            LaunchState(name, LaunchStage.Start, "Attaching to $name as it is running; nothing in its settings is changed")
+                        )
+                        running && hasZygoneBind -> Registry.launch(
+                            LaunchState(name, LaunchStage.Start, "Already running, with zygone's folder bound in")
+                        )
+
+                        running -> {
+                            // Without the bind the guest has no /run/zygone, so it can never
+                            // reach the socket. Restart it once, with the bind.
+                            Registry.launch(LaunchState(name, LaunchStage.Start, "Running without zygone's folder; restarting it once to add it"))
+                            notify(buildNotification(name, "Restarting it to give it zygone's folder", showActions = false))
+                            Ds.stop(name)
+                            val r = Ds.startWithZygoneBind(name)
+                            if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
+                        }
+
+                        else -> {
+                            Registry.launch(
+                                LaunchState(
+                                    name,
+                                    LaunchStage.Start,
+                                    if (hasZygoneBind) "Starting the container" else "Starting it with zygone's folder bound at /run/zygone",
+                                )
+                            )
+                            notify(buildNotification(name, "Starting the container", showActions = false))
+                            val r = if (hasZygoneBind) Ds.startWithZygoneBind(name) else Ds.startWithBind(name)
+                            if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
+                            stayedUp(name)?.let { return@launch failed(name, LaunchStage.Start, it) }
+                        }
+                    }
+                }
+
+                Registry.complete(name, LaunchStage.Start)
+
+                // 6. Desktop. The image's own `desktop` command wins, because that is
+                // what he types in the distro's terminal. Then a zygone unit, if the
+                // image ships one. Then a desktop this app knows how to start with the
+                // environment zygone's own units set.
+                val overrideCommand = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_cmd_$name")
+                val overrideUser = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_user_$name") ?: "root"
+                val units = runCatching { DesktopLauncher.units(name) }.getOrDefault(emptyList())
+                // No image script starts the desktop any more: the compositor is
+                // exec'd by the app, with its own flags, so the environment below is
+                // the one that reaches it.
+                val plan = when {
+                    // A command he set on the distro's screen wins over everything.
+                    overrideCommand != null -> DesktopLauncher.Plan(overrideCommand, overrideUser, "your setting")
+                    // A zygone unit in the image is zygone's own documented path.
+                    units.isNotEmpty() -> DesktopLauncher.Plan(null, overrideUser, "the image's zygone unit")
+                    else -> runCatching { DesktopLauncher.discover(name) }
+                        .getOrDefault(DesktopLauncher.Plan(null, overrideUser, "nothing found"))
+                }
+
+                var desktopNote = listOf(virglNote, serverNote, daemonNote).filter { it.isNotBlank() }.joinToString(" ")
+
+                // Counted before the desktop starts: any "showing the guest" after
+                // this is the desktop this launch started, never an older line.
+                val baseline = runCatching { Zy.shownCount() }.getOrDefault(0)
+                if (plan.command == null && units.isNotEmpty()) {
+                    Registry.launch(
+                        LaunchState(name, LaunchStage.Desktop, "The container starts its own desktop: ${units.first().substringAfterLast('/')}")
+                    )
+                } else {
+                    // A desktop from an earlier session holds the socket this launch
+                    // just replaced. It can never connect, so it is ended here rather
+                    // than waited for.
+                    val orphan = runCatching { DesktopLauncher.stopExisting(name) }.getOrDefault("")
+                    if (orphan.contains("killed")) {
+                        desktopNote = "A desktop from an earlier session was still running ($orphan) and held the old socket, " +
+                            "so it was ended before this launch started a new one."
+                    }
+                    Registry.launch(LaunchState(name, LaunchStage.Desktop, "Waiting for the container's init"))
+                    notify(buildNotification(name, "Waiting for the container", showActions = false))
+                    var waited = 0
+                    while (waited < 60 && !Ds.isRunning(name)) {
+                        delay(1_000)
+                        waited++
+                    }
+                    if (!Ds.isRunning(name)) {
+                        return@launch failed(name, LaunchStage.Desktop, "The container did not stay up, so no desktop could start in it.")
+                    }
+                    if (plan.command == null) {
+                        Journal.record(
+                            "desktop probe for '$name': nothing found",
+                            1,
+                            "looked for " + DesktopLauncher.LOOKED_FOR.joinToString(", "),
+                        )
+                        // A container prepared for Anland, Droidspaces' own KWin display
+                        // path, has no reason to carry a zygone-compatible session.
+                        val anland = runCatching {
+                            Ds.show()?.running?.firstOrNull { it.name == name }?.anlandSock
+                        }.getOrNull()
+                        DesktopSupport.markMissing(
+                            name,
+                            "no desktop found in $name. It was looked for on PATH and at " +
+                                DesktopLauncher.LOOKED_FOR.joinToString(", ") + ", and none of them is there.",
+                        )
+                        val imageScript = runCatching { DesktopLauncher.desktopCommand(name) }.getOrNull()
+                        desktopNote = "no desktop found in $name. It was looked for on PATH and at " +
+                            DesktopLauncher.LOOKED_FOR.joinToString(", ") + ", and none of them is there." +
+                            (if (imageScript != null)
+                                " The image ships its own $imageScript; the app no longer runs a script to start the desktop, so this one has to be named by hand."
+                            else "") +
+                            if (!anland.isNullOrBlank()) {
+                                " This container is set up for Anland, Droidspaces' own display path (it has a live " +
+                                    "anland_sock), so it needs a desktop for zygone installed before this can work."
+                            } else {
+                                ""
+                            }
+                    } else {
+                        Journal.record(
+                            "desktop probe for '$name': ${plan.command} as ${plan.user}",
+                            0,
+                            plan.foundBy,
+                        )
+                        // The zygone session has to exist before a compositor is
+                        // exec'd. Without it the compositor has nothing to draw into,
+                        // exits at once, and the launch reads like a crash: that is the
+                        // launch that ended with "nothing is connected to zygone".
+                        var sessionProblem = ""
+                        if (runCatching { Zy.status() }.getOrNull()?.daemonRunning != true) {
+                            Registry.launch(
+                                LaunchState(name, LaunchStage.Desktop, "Starting zygone's daemon, which the desktop draws into")
+                            )
+                            Zy.startDaemon()
+                            var waited = 0
+                            while (waited < 50 && !Zy.socketPresent()) {
+                                delay(200)
+                                waited++
+                            }
+                        }
+                        // A daemon with no session is not a session: after `zygone
+                        // stop` its socket, env and speaker are gone until something
+                        // opens one for a container. takeover is that verb in the
+                        // zygone this phone runs (v1.4.0 has no `start`), and it is
+                        // what makes /run/zygone/wayland-0 exist inside the container.
+                        var takeoverNote = ""
+                        if (!Zy.socketPresent()) {
+                            Registry.launch(
+                                LaunchState(name, LaunchStage.Desktop, "zygone has no session for $name; opening one")
+                            )
+                            val taken = runCatching { Zy.takeover(name) }.getOrNull()
+                            var waited = 0
+                            while (waited < 75 && !Zy.socketPresent()) {
+                                delay(200)
+                                waited++
+                            }
+                            takeoverNote = "zygone takeover -n $name: " +
+                                (taken?.output?.lines()?.firstOrNull { it.isNotBlank() } ?: "no answer")
+                            Journal.record(
+                                "zygone session for '$name'",
+                                if (Zy.socketPresent()) 0 else 1,
+                                takeoverNote,
+                            )
+                        }
+                        if (!Zy.socketPresent()) {
+                            sessionProblem = "zygone's daemon is not serving: ${Zy.GUEST_SOCKET} is not there, " +
+                                "so a compositor would have nothing to connect to. Nothing was started. " +
+                                takeoverNote
+                        } else {
+                            val inside = Shell.su(
+                                "${Ds.BIN} --name='$name' run 'test -S /run/zygone/wayland-0 && echo yes || echo no'",
+                                20_000,
+                            ).output.contains("yes")
+                            if (!inside) {
+                                sessionProblem = "the container has no /run/zygone/wayland-0: the bind of zygone's " +
+                                    "folder did not land, so a compositor would have nothing to connect to. Nothing was started."
+                            }
+                        }
+                        if (sessionProblem.isNotEmpty()) {
+                            Journal.record("zygone session missing before the desktop for '$name'", 1, sessionProblem)
+                            return@launch failed(name, LaunchStage.Desktop, sessionProblem)
+                        }
+
+                        Registry.launch(
+                            LaunchState(name, LaunchStage.Desktop, "Starting ${plan.command} as ${plan.user}, from ${plan.foundBy}")
+                        )
+                        notify(buildNotification(name, "Starting the desktop inside the container", showActions = false))
+                        val uid = runCatching { DesktopLauncher.effectiveUid(name, plan.user) }.getOrDefault("")
+                        Journal.record(
+                            "desktop user: asked for ${plan.user}, the wrapper reports uid ${uid.ifBlank { "unknown" }}",
+                            0,
+                            if (plan.user != "root" && uid != "0" && uid.isNotBlank()) "as asked"
+                            else if (plan.user != "root") "the switch did not take: it runs as uid ${uid.ifBlank { "unknown" }}"
+                            else "",
+                        )
+                        if (plan.user != "root" && uid == "0") {
+                            desktopNote = "The app asked for ${plan.user} but the desktop runs as root (uid 0); " +
+                                "the user switch did not take in this container."
+                        }
+                        // His rule first: the desktop's own paths belong to its user.
+                        val (desktopHome, desktopRuntime) = runCatching {
+                            DesktopLauncher.homeAndRuntime(name, plan.user)
+                        }.getOrDefault("/root" to "/run/user/0")
+                        val ownershipNote = runCatching {
+                            DesktopLauncher.ownUserPaths(name, plan.user, desktopHome, desktopRuntime)
+                        }.getOrDefault("")
+                        // Then the probe that decides which cause is real here: the
+                        // cache the glycin loader binds, and whether bwrap can make a
+                        // namespace as this account.
+                        val probe = runCatching { DesktopLauncher.probeLoader(name, plan.user, desktopHome) }.getOrNull()
+                        val sandbox = probe?.bwrap
+                        val sandboxNote = when (sandbox) {
+                            true -> "bwrap works here, so the loader sandbox is left on"
+                            false -> "bwrap cannot make a namespace here" +
+                                (if (probe.detail.isBlank()) "" else " (${probe.detail})") +
+                                ", so the loader sandbox is off for this desktop"
+                            null -> "bwrap is not installed here, so the loader sandbox question does not arise"
+                        } + (if (probe?.cacheWritable == false)
+                            "; and $desktopHome/.cache/glycin was not writable by ${plan.user}, which is the other candidate cause" else "")
+                        val started = DesktopLauncher.start(name, plan, graphics, sandbox)
+                        if (!started.ok) {
+                            desktopNote = "Starting the desktop inside the container failed: ${started.output.take(200)}"
+                        } else {
+                            // Two samples, not one: a session that dies at five
+                            // seconds is not "still running".
+                            delay(3_000)
+                            val aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                            delay(3_000)
+                            val alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                            val desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
+                            desktopNote = "The app started the compositor itself: ${plan.command}" +
+                                (if (plan.args.isNotBlank()) " ${plan.args}" else "") +
+                                " as ${plan.user}, from ${plan.foundBy}. " +
+                                (if (alive) "It was still running six seconds later." else "It exited within six seconds.") +
+                                "\nGraphics: ${graphics.line}" +
+                                (if (ownershipNote.isBlank()) "" else "\n$ownershipNote") +
+                                "\n$sandboxNote" +
+                                (if (desktopLog.isBlank()) "" else "\nIts own log:\n$desktopLog")
+                        }
+                    }
+                }
+
+                // VirGL end to end: Droidspaces bridges its server's socket into the
+                // container at /tmp/.virgl_test. If that is missing, virpipe has
+                // nothing to talk to and the desktop draws in software whatever the
+                // environment says, so the launch says which it is.
+                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                    val bridged = runCatching {
+                        Shell.su(
+                            "${Ds.BIN} --name='$name' run 'test -S ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET} && echo yes || echo no'",
+                            20_000,
+                        ).output.contains("yes")
+                    }.getOrDefault(false)
+                    val line = if (bridged)
+                        "VirGL: the server's socket is in the container at ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET}"
+                    else
+                        "VirGL: no socket at ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET} in the container, so this desktop cannot have drawn on the GPU"
+                    Journal.record("virgl bridge for '$name'", if (bridged) 0 else 1, line)
+                    desktopNote = (if (desktopNote.isBlank()) "" else desktopNote + " ") + line
+                }
+                Registry.complete(name, LaunchStage.Desktop)
+
+                // 7. Show. zygone itself is asked whether a desktop is shown:
+                // `zygone show` answers "shown" and exits 0 only when one is, and
+                // that is the state the stage is about. Its log line "showing the
+                // guest" is the same event, but the daemon truncates that file when
+                // it starts, so a byte offset into it is not dependable.
+                val netnsNote = if (runCatching { Ds.netnsIsHost(name) }.getOrNull() == true) {
+                    "The container is in the host's own network namespace, so Droidspaces refused to wire NAT into it " +
+                        "(its own log says so) and the container has no internet of its own."
+                } else ""
+                val guest = runCatching { Ds.guestReport(name) }.getOrDefault("(the container did not answer)")
+                var shown = false
+                var ended = ""
+                val startedAt = System.currentTimeMillis()
+                while (System.currentTimeMillis() - startedAt < DESKTOP_TIMEOUT_MS) {
+                    val seconds = (System.currentTimeMillis() - startedAt) / 1000
+                    Registry.launch(LaunchState(name, LaunchStage.Show, "Waiting for the desktop, ${seconds}s"))
+                    notify(buildNotification(name, "Waiting for the desktop, ${seconds}s", showActions = false))
+
+                    // zygone's log is the event; `show` is asked only now and then,
+                    // because it signals the daemon and a storm of signals during a
+                    // connection is not free.
+                    // The desktop is connected when a process in the container holds
+                    // zygone's socket open. That is the fact; zygone's log wording is
+                    // only ever the second opinion.
+                    // zygone's own statement first: a "showing the guest" line that
+                    // appeared after this launch began is the answer.
+                    if (runCatching { Zy.shownCount() }.getOrDefault(0) > baseline) {
+                        shown = true
+                        DesktopSupport.markPresent(name)
+                        break
+                    }
+                    // Second signal, in case the daemon was already running: the
+                    // socket held open by a process inside the container.
+                    // The same probe the screens use, so the launch cannot call a
+                    // desktop connected that the distro screen calls absent.
+                    if (runCatching { Ds.guestLive(name, true) }.getOrDefault(false) == true) {
+                        shown = true
+                        DesktopSupport.markPresent(name)
+                        break
+                    }
+                    // No `show` in this loop: each one signals the daemon and is
+                    // logged by it as "no desktop is waiting", which is noise. The
+                    // log line above is the event; the stage ends on it.
+                    ended = when {
+                        !Ds.isRunning(name) -> "The container stopped before a desktop appeared."
+                        // Every desktop this app starts now writes the same pid
+                        // file, so one check covers all of them.
+                        seconds >= 6 && seconds % 6 == 0L &&
+                            !runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true) ->
+                            "The desktop exited: " + DesktopLauncher.deathReason(name)
+                        else -> ""
+                    }
+                    if (ended.isNotEmpty()) break
+                    delay(POLL_MS)
+                }
+
+                val containerLog = runCatching { Ds.logTail(name, 14) }.getOrDefault("")
+                val zygoneLog = runCatching { Zy.logTail(40) }.getOrDefault("").trim()
+
+                if (!shown) {
+                    // With -t, zygone is holding Android's UI down and will wait for a
+                    // guest that is not coming. Ending it gives the phone back; the app
+                    // says so, and says what went down with it.
+                    var endedTakeover = ""
+                    if (startedByZygone && takeoverWanted) {
+                        Zy.stop()
+                        delay(500)
+                        endedTakeover = "zygone start was ended so Android's UI comes back; a container it booted with -t goes down with it."
+                    }
+                    val stillRunning = runCatching { Ds.isRunning(name) }.getOrDefault(false)
+                    val reason = buildString {
+                        append("No desktop connected to zygone within ${DESKTOP_TIMEOUT_MS / 1000} seconds.")
+                        if (ended.isNotEmpty()) append(" ").append(ended)
+                        append(
+                            if (stillRunning) " The container is still running; Stop the container ends it."
+                            else " The container is not running either."
+                        )
+                        if (endedTakeover.isNotEmpty()) append(" ").append(endedTakeover)
+                        if (netnsNote.isNotEmpty()) append("\n\n").append(netnsNote)
+                        if (desktopNote.isNotEmpty()) append("\n\n").append(desktopNote)
+                        if (zygoneLog.isNotEmpty()) append("\n\nzygone's log:\n").append(zygoneLog)
+                        val desktopSaid = runCatching { DesktopLauncher.logTail(name, 12) }.getOrDefault("")
+                        if (desktopSaid.isNotBlank()) append("\n\nThe desktop's own log:\n").append(desktopSaid)
+                        if (startedByZygone) append("\n\nzygone start's own output:\n").append(Zy.startLog().take(800))
+                        append("\n\nThe container, checked from inside:\n").append(guest)
+                        append(notesFor(containerLog))
+                    }
+                    Registry.launch(
+                        LaunchState(name, LaunchStage.Show, "No desktop connected", failure = reason, finished = true, logTail = containerLog)
+                    )
+                    notify(buildNotification(name, "The container is up, but no desktop connected", showActions = true))
+                    return@launch
+                }
+
+                // 8. Take the screen. The desktop is on screen; with the setting on,
+                // zygone now stops Android's UI so the guest has all of it. It is
+                // asked for the desktop that is shown, so no container is touched.
+                var takeoverNote = ""
+                if (useStart && takeoverWanted) {
+                    takeoverNote = "" // start -t took the screen itself
+                } else if (dev.auroxion.distros.data.SafePrefs.bool(prefs, "replace_desktop", false)) {
+                    Registry.launch(LaunchState(name, LaunchStage.Show, "Handing the screen to the desktop"))
+                    notify(buildNotification(name, "Handing the screen to the desktop", showActions = false))
+                    val t = runCatching { Zy.takeoverShown() }.getOrNull()
+                    if (t == null || !t.ok) {
+                        takeoverNote = "Android's UI is still running: zygone answered \"" + (t?.output?.take(160) ?: "no answer") +
+                            "\". The desktop is on screen either way."
+                    }
+                }
+
+                Registry.complete(name, LaunchStage.Show)
+                Registry.launch(
+                    LaunchState(
+                        name,
+                        LaunchStage.Show,
+                        when {
+                            useStart && takeoverWanted -> "The desktop is up, with Android's UI stopped (zygone start -t)"
+                            takeoverNote.isEmpty() && dev.auroxion.distros.data.SafePrefs.bool(prefs, "replace_desktop", false) -> "The desktop is up, with Android's UI stopped"
+                            else -> "The desktop is up, with Android still running behind it"
+                        },
+                        finished = true,
+                        logTail = containerLog,
+                        note = listOf(
+                            if (netNote.isNotEmpty()) "Networking: $netNote" else "",
+                            netnsNote,
+                            desktopNote,
+                            takeoverNote,
+                        ).filter { it.isNotEmpty() }.joinToString("\n\n"),
+                    )
+                )
+                notify(buildNotification(name, "The desktop is up", showActions = true))
+            } catch (t: Throwable) {
+                failed(name, Reasons.describe(t))
+            } finally {
+                stopForeground(STOP_FOREGROUND_DETACH)
+                stopSelf()
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    /**
+     * Plain notes for things his own log already said, so a slow or silent
+     * desktop is not a mystery: the container asked for VirGL or PulseAudio and
+     * Droidspaces could not find their sockets.
+     */
+    private fun notesFor(log: String): String {
+        val notes = mutableListOf<String>()
+        if (log.contains("VirGL: socket not found", ignoreCase = true)) {
+            notes += "VirGL is on in this container but its socket was missing, so the desktop is drawn without the GPU."
+        }
+        if (log.contains("PulseAudio: socket not found", ignoreCase = true)) {
+            notes += "PulseAudio is on in this container but its socket was missing, so the desktop has no sound."
+        }
+        return if (notes.isEmpty()) "" else "\n\n" + notes.joinToString("\n")
+    }
+
+    /**
+     * A container that Droidspaces starts and then loses is the thing to catch
+     * first: every command after it would fail for that reason alone, and say
+     * nothing about the desktop. Twelve seconds is enough for a veth, a NAT rule
+     * and an init to fail, and short enough to say so while he is still looking.
+     */
+    private suspend fun stayedUp(name: String): String? {
+        var seconds = 0
+        while (seconds < 12) {
+            delay(1_000)
+            seconds++
+            if (!Ds.isRunning(name)) {
+                return "$name was started, and was gone ${seconds}s later. Nothing inside it was tried.\n\n" +
+                    "Droidspaces' own log:\n" + Ds.logTail(name, 20)
+            }
+        }
+        return null
+    }
+
+    /**
+     * The sentence, from the rule in ShowNotice and the one fact it does not have:
+     * whether the container runs, which is Droidspaces' answer and never a guess.
+     */
+    private suspend fun noDesktopLine(name: String, why: ShowNotice.Why): String {
+        val running = name.isNotBlank() && runCatching { Ds.isRunning(name) }.getOrDefault(false)
+        return ShowNotice.noDesktop(name, running, why)
+    }
+
+    private suspend fun failed(name: String, reason: String) = failed(name, LaunchStage.Preflight, reason)
+
+    /**
+     * Droidspaces' start and restart run a requirements check first, and say only
+     * "Missing N required feature(s)". Its own check names them, so a start that
+     * dies there is reported with the names rather than the count.
+     */
+    private suspend fun startFailure(name: String, output: String): String {
+        val base = "Droidspaces could not start $name: ${output.take(300)}"
+        if (!output.contains("required feature")) return base
+        val check = runCatching { Ds.check() }.getOrNull() ?: return base
+        val named = check.missing.joinToString(", ") { it.replace('_', ' ') }
+        return base + "\n\nDroidspaces' own check names these as missing: " +
+            (named.ifBlank { "it did not say which" }) + "."
+    }
+
+    private suspend fun failed(name: String, stage: LaunchStage, reason: String) {
+        val log = runCatching { Ds.logTail(name, 12) }.getOrDefault("")
+        val stillRunning = runCatching { Ds.isRunning(name) }.getOrDefault(false)
+        val text = if (stillRunning) "$reason\n\nThe container is still running." else reason
+        // The full evidence lives in the journal; the panel gets the short form.
+        Journal.record("launch failed for '$name' at ${stage.label}", 1, text.take(4000))
+        Registry.launch(
+            LaunchState(name, stage, "Stopped", failure = FailurePanel.short(text), finished = true, logTail = log)
+        )
+        notify(buildNotification(name, FailurePanel.short(reason), showActions = true))
+    }
+
+    /**
+     * Installing a graphical environment, as its own path.
+     *
+     * Every step that can refuse does, before anything is changed: an unknown
+     * family is said so with no package name invented, and a container with no
+     * network is told before the package manager is asked to fail halfway. The
+     * command is in the state the whole time, so what is shown is what runs.
+     */
+    private suspend fun installDesktop(name: String) {
+        val started = System.currentTimeMillis()
+        fun state(stage: String, command: String = "", family: String = "", detail: String = "", running: Boolean = true, failure: String? = null, finished: Boolean = false) =
+            Registry.DeskInstall(
+                name = name, stage = stage, command = command, family = family, detail = detail,
+                running = running, finished = finished, failure = failure,
+                elapsedSec = ((System.currentTimeMillis() - started) / 1000).toInt(),
+            )
+
+        try {
+            Registry.deskInstall(state("Reading the container's own /etc/os-release"))
+            val reading = runCatching { DesktopInstall.read(name) }.getOrElse { failure ->
+                Registry.deskInstall(state("It could not be read", running = false, finished = true,
+                    failure = "The container did not answer with /etc/os-release: ${Reasons.describe(failure)}"))
+                return
+            }
+            val plan = DesktopInstall.plan(reading)
+            if (plan == null) {
+                val said = buildString {
+                    append("This container says ID=${reading.id.ifBlank { "(nothing)" }}")
+                    if (reading.idLike.isNotBlank()) append(" and ID_LIKE=${reading.idLike}")
+                    if (reading.pretty.isNotBlank()) append(", \"${reading.pretty}\"")
+                    append(".\n\nThis app has a package set for Alpine, Debian, Arch and Fedora only, so it will not ")
+                    append("invent a package name for this one. Nothing was installed and nothing was changed.")
+                }
+                Registry.deskInstall(state("No package set for this family", running = false, finished = true, failure = said))
+                return
+            }
+
+            Registry.deskInstall(state("Checking the container can reach the network", command = plan.command, family = plan.family))
+            val unreachable = runCatching { DesktopInstall.network(name, plan.mirrorHost) }.getOrNull()
+            if (unreachable != null) {
+                val why = buildString {
+                    append("No network in $name: $unreachable.\n\n")
+                    append("Installing ${plan.packages.joinToString(" ")} needs it, so nothing was installed. ")
+                    append("A container in the host's own network namespace has no internet of its own, which ")
+                    append("Droidspaces' log says when it refuses to wire NAT into it.")
+                }
+                Registry.deskInstall(state("No network", command = plan.command, family = plan.family, running = false, finished = true, failure = why))
+                return
+            }
+
+            Registry.deskInstall(state("Installing ${plan.packages.joinToString(" ")} with ${plan.manager}", command = plan.command, family = plan.family))
+            notify(buildNotification(name, "Installing a desktop with ${plan.manager}", showActions = false))
+
+            // The ticker is what the screen shows: the package manager itself says
+            // nothing until it is done.
+            val ticker = scope.launch {
+                while (true) {
+                    delay(1_000)
+                    val now = Registry.deskInstalls.value[name] ?: return@launch
+                    if (!now.running) return@launch
+                    Registry.deskInstall(now.copy(elapsedSec = ((System.currentTimeMillis() - started) / 1000).toInt()))
+                }
+            }
+            val result = runCatching { DesktopInstall.install(name, plan.command) }
+            ticker.cancel()
+
+            val output = result.getOrNull()?.output.orEmpty()
+            Journal.record("install a desktop in '$name': ${plan.command}", result.getOrNull()?.code ?: -1, output.take(4000))
+
+            if (result.isFailure || result.getOrNull()?.ok != true) {
+                val why = buildString {
+                    append("${plan.manager} did not finish the install.\n\n")
+                    append("The command was:\n${plan.command}\n\n")
+                    append("Its own words, last lines:\n")
+                    append(output.lines().takeLast(20).joinToString("\n").ifBlank { "(it printed nothing)" })
+                    append("\n\nThe container may now hold part of an install; running this again continues it.")
+                }
+                Registry.deskInstall(state("The install did not finish", command = plan.command, family = plan.family, running = false, finished = true, failure = why))
+                notify(buildNotification(name, "The desktop install did not finish", showActions = true))
+                return
+            }
+
+            // Installed. The probe again, because a package that landed is not the
+            // same thing as a session this app can start.
+            Registry.deskInstall(state("Installed. Looking for the desktop again", command = plan.command, family = plan.family, detail = output.lines().takeLast(4).joinToString("\n")))
+            val found = runCatching { DesktopLauncher.discover(name) }.getOrNull()
+            if (found == null || found.command == null) {
+                Registry.deskInstall(state("Installed, but no desktop was found", command = plan.command, family = plan.family, running = false, finished = true,
+                    failure = "The packages installed, but the probe still finds no session it can start in $name. " +
+                        "It looked for " + DesktopLauncher.LOOKED_FOR.joinToString(", ") + "."))
+                return
+            }
+            Registry.deskInstall(state("Installed. Starting ${found.label.ifBlank { found.command }}", command = plan.command, family = plan.family, running = false, finished = true,
+                detail = "The probe now finds ${found.command} (${found.foundBy}), so the launch continues into it."))
+            notify(buildNotification(name, "The desktop is installed; starting it", showActions = false))
+            // Continue into the desktop: the same launch path, which starts the
+            // session the probe just found.
+            startService(
+                Intent(this@LaunchService, LaunchService::class.java)
+                    .setAction(ACTION_START)
+                    .putExtra(EXTRA_NAME, name)
+                    .putExtra(EXTRA_REPLACE_DESKTOP, dev.auroxion.distros.data.SafePrefs.bool(getSharedPreferences("distros", 0), "replace_desktop", false))
+                    .putExtra(EXTRA_ORIGIN, "after installing a desktop in $name")
+            )
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            Registry.deskInstall(state("Stopped", running = false, finished = true, failure = "The install was stopped. What it had installed so far stays in the container."))
+            throw c
+        }
+    }
+
+    private fun notify(notification: Notification) {
+        runCatching { NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification) }
+    }
+
+    private fun buildNotification(name: String, line: String, showActions: Boolean): Notification {
+        val open = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val show = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, LaunchService::class.java).setAction(ACTION_SHOW),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopContainer = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, LaunchService::class.java).setAction(ACTION_STOP_CONTAINER).putExtra(EXTRA_NAME, name),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, DistrosApp.CHANNEL_LAUNCH)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            // The name the app shows for that distro, which is the container's own
+            // name unless it was edited.
+            .setContentTitle(DistroLook.displayName(name))
+            .setContentText(line)
+            .setContentIntent(open)
+            .setOnlyAlertOnce(true)
+            .setOngoing(!showActions)
+            .apply {
+                if (showActions) {
+                    addAction(0, "Show desktop", show)
+                    addAction(0, "Stop container", stopContainer)
+                }
+            }
+            .build()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_START = "dev.auroxion.distros.LAUNCH"
+
+        /** Return to the desktop: `zygone show` when a daemon is there, a launch only when none is. */
+        const val ACTION_OPEN = "dev.auroxion.distros.OPEN"
+        const val ACTION_SHOW = "dev.auroxion.distros.SHOW_DESKTOP"
+        const val ACTION_INSTALL_DESKTOP = "dev.auroxion.distros.INSTALL_DESKTOP"
+        const val ACTION_CANCEL_INSTALL = "dev.auroxion.distros.CANCEL_INSTALL"
+        const val ACTION_STOP_CONTAINER = "dev.auroxion.distros.STOP_CONTAINER"
+        const val EXTRA_NAME = "name"
+        const val EXTRA_REPLACE_DESKTOP = "replace_desktop"
+        /** Where that answer came from: the setting, or the switch on the screen. */
+        const val EXTRA_REPLACE_FROM = "replace_desktop_from"
+        private const val NOTIFICATION_ID = 4202
+
+        /** A cold container boots systemd and then a compositor; 90 s is the plan's budget. */
+        private const val DESKTOP_TIMEOUT_MS = 90_000L
+        private const val POLL_MS = 1_500L
+
+        /**
+         * Every way back to a distro goes through here: the shortcut, the library
+         * tile, the distro screen's button. It asks zygone to show a desktop that
+         * is already there, and only launches when there is no daemon at all.
+         */
+        fun open(context: Context, name: String, replaceDesktop: Boolean, origin: String = "app") {
+            context.startService(
+                Intent(context, LaunchService::class.java)
+                    .setAction(ACTION_OPEN)
+                    .putExtra(EXTRA_NAME, name)
+                    .putExtra(EXTRA_REPLACE_DESKTOP, replaceDesktop)
+                    .putExtra(EXTRA_ORIGIN, origin)
+            )
+        }
+
+        /** Install a graphical environment into a container that has none. */
+        fun installDesktop(context: Context, name: String) {
+            context.startService(
+                Intent(context, LaunchService::class.java)
+                    .setAction(ACTION_INSTALL_DESKTOP)
+                    .putExtra(EXTRA_NAME, name)
+            )
+        }
+
+        /** Stop an install in progress. What it already installed stays in the container. */
+        fun cancelInstall(context: Context, name: String) {
+            context.startService(
+                Intent(context, LaunchService::class.java)
+                    .setAction(ACTION_CANCEL_INSTALL)
+                    .putExtra(EXTRA_NAME, name)
+            )
+        }
+
+        /** The desktop is already up: zygone brings it back instead of a new launch. */
+        fun show(context: Context, name: String) {
+            context.startService(
+                Intent(context, LaunchService::class.java)
+                    .setAction(ACTION_SHOW)
+                    .putExtra(EXTRA_NAME, name)
+            )
+        }
+
+        /** Where a launch was asked for, so the journal's first line names both. */
+        const val EXTRA_ORIGIN = "origin"
+
+        fun start(context: Context, name: String, replaceDesktop: Boolean, origin: String = "app", from: String = "the launch request") {
+            val intent = Intent(context, LaunchService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_NAME, name)
+                putExtra(EXTRA_REPLACE_DESKTOP, replaceDesktop)
+                putExtra(EXTRA_ORIGIN, origin)
+            }
+            context.startForegroundService(intent)
+        }
+    }
+}
