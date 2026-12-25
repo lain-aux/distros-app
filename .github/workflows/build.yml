@@ -11,18 +11,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
-
+      # The runner image already has the Android SDK; installing packages with the
+      # image's own sdkmanager avoids the separate setup action, which asks for a
+      # "tools" package that the current SDK repository no longer serves.
       - name: Android SDK platform 37
         run: |
-          sdkmanager "platforms;android-37" "build-tools;37.0.0"
-          sdkmanager "platforms;android-37.1"
-          sdkmanager --list_installed | sed -n '1,40p'
+          set -x
+          SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0"
+          "$SDKMANAGER" "platforms;android-37.1" || echo "android-37.1 is not offered by this SDK channel"
+          "$SDKMANAGER" --list_installed | sed -n '1,40p'
 
       - uses: gradle/actions/setup-gradle@v4
         with:
