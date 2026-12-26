@@ -605,6 +605,26 @@ class LaunchService : Service() {
 
                 Registry.complete(name, LaunchStage.Start)
 
+                // The container's own GPU driver, when this phone and this container are a
+                // pair the app has a package for. It runs with the container up, because
+                // the payload is installed inside it, and it says which source it used.
+                var gpuNote = ""
+                runCatching {
+                    val gpuContainer = dev.auroxion.distros.data.GpuSetup.container(name)
+                    val gpuPlan = dev.auroxion.distros.data.GpuSetup.plan(
+                        dev.auroxion.distros.data.GpuSetup.device(), gpuContainer,
+                    )
+                    if (gpuPlan.install) {
+                        Registry.launch(
+                            LaunchState(name, LaunchStage.Start, "Installing the GPU driver this phone needs"),
+                        )
+                        val error = dev.auroxion.distros.data.GpuSetup.install(name, gpuPlan, applicationContext)
+                        gpuNote = if (error == null)
+                            "GPU driver: the container now has the PanVK driver for this phone's GPU."
+                        else "GPU driver: not installed ($error)"
+                    }
+                }.onFailure { gpuNote = "GPU driver: the check itself failed (${it.message ?: "unknown"})" }
+
                 // 6. Desktop. The image's own `desktop` command wins, because that is
                 // what he types in the distro's terminal. Then a zygone unit, if the
                 // image ships one. Then a desktop this app knows how to start with the
@@ -624,7 +644,7 @@ class LaunchService : Service() {
                         .getOrDefault(DesktopLauncher.Plan(null, overrideUser, "nothing found"))
                 }
 
-                var desktopNote = listOf(virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")
+                var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")
 
                 // Counted before the desktop starts: any "showing the guest" after
                 // this is the desktop this launch started, never an older line.

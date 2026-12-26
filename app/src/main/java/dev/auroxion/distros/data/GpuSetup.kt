@@ -163,53 +163,92 @@ printf 'DISTRO=%s\nVER=%s\nLIBC=%s\nVK=%s\nPAYLOAD=%s\nICD=%s\n' "${'$'}id" "${'
      * container's own wget, and the sha256 is checked before the tarball is unpacked:
      * a wrong or truncated file stops before it can touch /.
      */
-    suspend fun install(name: String, plan: GpuPlan): String? {
+    /**
+     * Installs the payload inside the container.
+     *
+     * Two sources, in this order: the container fetches it with its own wget/curl,
+     * and if that cannot happen the app pushes the copy it carries in its own assets
+     * through the container's shell. Either way the sha256 is checked before anything
+     * is unpacked, and the journal says which source was used.
+     */
+    suspend fun install(name: String, plan: GpuPlan, context: android.content.Context? = null): String? {
         val url = plan.url ?: return "No package is chosen for this container"
-        val sha = plan.sha256 ?: return "No checksum is known for that package"
-        val script = """
-set -e
-cd /tmp
-if command -v wget >/dev/null 2>&1; then
-  wget -q -O /tmp/panvk.tar.gz '$url'
-elif command -v curl >/dev/null 2>&1; then
-  curl -fsSL -o /tmp/panvk.tar.gz '$url'
-else
-  echo __NODOWNLOADER__
-  exit 3
-fi
-if [ ! -s /tmp/panvk.tar.gz ]; then echo __NOFILE__; exit 5; fi
-got=${'$'}(sha256sum /tmp/panvk.tar.gz 2>/dev/null | cut -d' ' -f1)
-if [ "${'$'}got" != "$sha" ]; then
-  echo "__SHA__ ${'$'}got"
-  rm -f /tmp/panvk.tar.gz
-  exit 4
-fi
-tar -xzf /tmp/panvk.tar.gz -C /
-rm -f /tmp/panvk.tar.gz
-if [ -f /usr/lib/libvulkan_panfrost.so ] && [ -f $ICD ]; then echo __OK__; else echo __MISSING__; fi
-"""
-        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
-        val out = Shell.su(
-            "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d | sh'",
-            120_000,
+        val sha = plan.sha256 ?: "No checksum is known for that package"
+        if (sha.length != 64) return "No checksum is known for that package"
+
+        val fetch = Shell.su(
+            "${Ds.BIN} --name='$name' run 'cd /tmp; rm -f /tmp/panvk.tar.gz; " +
+                "if command -v wget >/dev/null 2>&1; then wget -q -O /tmp/panvk.tar.gz \"$url\"; " +
+                "elif command -v curl >/dev/null 2>&1; then curl -fsSL -o /tmp/panvk.tar.gz \"$url\"; " +
+                "else echo __NODOWNLOADER__; exit 3; fi; " +
+                "if [ -s /tmp/panvk.tar.gz ]; then echo __GOT__; else echo __NOFILE__; fi'",
+            180_000,
+        ).output
+
+        var source = "the container fetched it"
+        if (!fetch.contains("__GOT__")) {
+            // The bundled copy. It goes in through the container's shell, in chunks, as
+            // base64: there is no shared path between the app and a running container
+            // that this app may write to.
+            val pushed = pushBundled(name, context)
+            if (pushed != null) {
+                Journal.record("GPU driver: bundled payload could not be pushed for '$name'", 1, pushed)
+                return pushed
+            }
+            source = "the app's own bundled copy"
+        }
+
+        val unpack = Shell.su(
+            "${Ds.BIN} --name='$name' run 'got=\$(sha256sum /tmp/panvk.tar.gz 2>/dev/null | cut -d\" \" -f1); " +
+                "if [ \"\$got\" != \"$sha\" ]; then echo \"__SHA__ \$got\"; rm -f /tmp/panvk.tar.gz; exit 4; fi; " +
+                "tar -xzf /tmp/panvk.tar.gz -C / && rm -f /tmp/panvk.tar.gz /tmp/panvk.b64 && " +
+                "if [ -f /usr/lib/libvulkan_panfrost.so ] && [ -f $ICD ]; then echo __OK__; else echo __MISSING__; fi'",
+            180_000,
         ).output
         val error = when {
-            out.contains("__OK__") -> null
-            out.contains("__NOFILE__") ->
-                "The container could not download the driver: no file arrived, so it has no route to the internet. Give the container network access (its NAT) and try again; nothing was changed."
-            out.contains("__NODOWNLOADER__") ->
-                "The container has neither wget nor curl, so it cannot fetch the driver. Install one in the distro, or give the container network access first."
-            out.contains("__SHA__") ->
-                "The download did not match the pinned sha256 (got ${out.substringAfter("__SHA__").trim().take(64)}), so nothing was unpacked."
-            out.contains("__MISSING__") ->
+            unpack.contains("__OK__") -> null
+            unpack.contains("__SHA__") ->
+                "The payload did not match the pinned sha256 (got ${unpack.substringAfter("__SHA__").trim().take(64)}), so nothing was unpacked."
+            unpack.contains("__MISSING__") ->
                 "The tarball was unpacked but the driver files are not where they should be; nothing is claimed."
-            else -> "The install did not finish: ${out.trim().take(200)}"
+            else -> "The install did not finish: ${unpack.trim().take(200)}"
         }
         Journal.record(
             "GPU driver install for '$name'",
             if (error == null) 0 else 1,
-            if (error == null) "PanVK payload unpacked into / and both files are in place" else error,
+            if (error == null) "PanVK unpacked into / from $source and both files are in place" else error,
         )
         return error
+    }
+
+    /**
+     * Copies the payload the app carries into the container, in base64 chunks, and
+     * leaves it at /tmp/panvk.b64. Returns null when it landed, or why it did not.
+     */
+    private suspend fun pushBundled(name: String, context: android.content.Context?): String? {
+        if (context == null) return "There is no bundled copy to fall back to, and the container could not download it."
+        val bytes = runCatching {
+            context.assets.open("panvk.tar.gz").use { it.readBytes() }
+        }.getOrNull() ?: return "The bundled copy is missing from this install, and the container could not download it."
+        val encoder = java.util.Base64.getEncoder()
+        val chunk = 384 * 1024
+        Shell.su("${Ds.BIN} --name='$name' run 'rm -f /tmp/panvk.b64'", 30_000)
+        var offset = 0
+        while (offset < bytes.size) {
+            val end = minOf(offset + chunk, bytes.size)
+            val part = encoder.encodeToString(bytes.copyOfRange(offset, end))
+            val r = Shell.su(
+                "${Ds.BIN} --name='$name' run 'printf %s \"$part\" >> /tmp/panvk.b64'",
+                60_000,
+            )
+            if (!r.ok) return "Pushing the bundled copy stopped at byte $offset: ${r.output.take(120)}"
+            offset = end
+        }
+        val decode = Shell.su(
+            "${Ds.BIN} --name='$name' run 'base64 -d /tmp/panvk.b64 > /tmp/panvk.tar.gz && echo __DECODED__'",
+            120_000,
+        ).output
+        if (!decode.contains("__DECODED__")) return "The bundled copy did not decode inside the container."
+        return null
     }
 }

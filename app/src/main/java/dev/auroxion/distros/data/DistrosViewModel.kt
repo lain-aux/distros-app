@@ -429,7 +429,7 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
             val current = _gpu.value[name] ?: GpuUi()
             val plan = current.plan ?: return@launch
             _gpu.value = _gpu.value + (name to current.copy(busy = true, result = null))
-            val error = GpuSetup.install(name, plan)
+            val error = GpuSetup.install(name, plan, getApplication())
             val after = runCatching { GpuSetup.container(name) }.getOrNull()
             val device = _gpu.value[name]?.device
             val fresh = if (device != null && after != null) GpuSetup.plan(device, after) else plan
