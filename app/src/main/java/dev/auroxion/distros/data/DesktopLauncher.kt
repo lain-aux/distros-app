@@ -377,6 +377,60 @@ object DesktopLauncher {
     }
 
     /**
+     * sudo for the desktop's own account.
+     *
+     * The accounts these images create have no password, so a sudo that asks for one
+     * is a sudo that cannot be used: the entry is NOPASSWD, which is what a container
+     * account with no password can have anyway. Everything is verified rather than
+     * assumed: visudo -c parses the file, and `sudo -n true` is run as the account.
+     */
+    suspend fun ensureSudo(name: String, user: String): String? {
+        if (user == "root") return null
+        val script = """
+u="$user"
+file=/etc/sudoers.d/90-distros-"${'$'}u"
+if ! command -v sudo >/dev/null 2>&1; then
+  if command -v apk >/dev/null 2>&1; then apk add --no-cache sudo >/dev/null 2>&1
+  elif command -v apt-get >/dev/null 2>&1; then apt-get update >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y sudo >/dev/null 2>&1
+  elif command -v dnf >/dev/null 2>&1; then dnf install -y sudo >/dev/null 2>&1
+  elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm sudo >/dev/null 2>&1
+  fi
+fi
+if ! command -v sudo >/dev/null 2>&1; then echo __NOSUDO__; exit 0; fi
+for g in wheel sudo; do
+  if getent group "${'$'}g" >/dev/null 2>&1; then
+    addgroup "${'$'}u" "${'$'}g" 2>/dev/null || usermod -aG "${'$'}g" "${'$'}u" 2>/dev/null || true
+  fi
+done
+mkdir -p /etc/sudoers.d
+printf '%s ALL=(ALL) NOPASSWD: ALL
+' "${'$'}u" > "${'$'}file"
+chmod 0440 "${'$'}file"
+ok=${'$'}(visudo -cf "${'$'}file" >/dev/null 2>&1 && echo yes || echo no)
+works=${'$'}(su "${'$'}u" -c 'sudo -n true' >/dev/null 2>&1 && echo yes || echo no)
+echo "SUDO=yes FILE=${'$'}ok RUNS=${'$'}works PATH=${'$'}file"
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d | sh'",
+            120_000,
+        ).output
+        if (out.contains("__NOSUDO__")) {
+            Journal.record("sudo for '$name': not installed and could not be installed", 1, "no sudo binary after the attempt")
+            return "sudo is not installed in this container and could not be installed (no package manager, or no network)."
+        }
+        val fileOk = out.contains("FILE=yes")
+        val runs = out.contains("RUNS=yes")
+        val line = when {
+            fileOk && runs -> "sudo works for $user without a password (NOPASSWD entry, visudo parsed it)."
+            !fileOk -> "The sudoers entry for $user did not parse, so sudo is not set up."
+            else -> "The sudoers entry is in place but sudo -n still fails for $user."
+        }
+        Journal.record("sudo for '$name' as $user", if (fileOk && runs) 0 else 1, line)
+        return line
+    }
+
+    /**
      * Whether the desktop user can open the GPU node, and making it so when it cannot.
      *
      * Droidspaces hands the container /dev/mali0 as crw-rw---- root:droidspaces-gpu

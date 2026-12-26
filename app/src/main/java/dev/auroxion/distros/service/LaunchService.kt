@@ -608,29 +608,7 @@ class LaunchService : Service() {
                 // The container's own GPU driver, when this phone and this container are a
                 // pair the app has a package for. It runs with the container up, because
                 // the payload is installed inside it, and it says which source it used.
-                var gpuNote = ""
-                // The desktop user and the GPU node, before the desktop starts: the node
-                // is root:<gpu gid> 0660, and a regular account is in neither.
-                val gpuUser = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_user_$name") ?: "root"
-                val gpuAccess = runCatching {
-                    DesktopLauncher.ensureGpuAccess(name, gpuUser)
-                }.getOrNull()
-                if (gpuAccess != null) gpuNote = "GPU access: $gpuAccess"
-                runCatching {
-                    val gpuContainer = dev.auroxion.distros.data.GpuSetup.container(name)
-                    val gpuPlan = dev.auroxion.distros.data.GpuSetup.plan(
-                        dev.auroxion.distros.data.GpuSetup.device(), gpuContainer,
-                    )
-                    if (gpuPlan.install) {
-                        Registry.launch(
-                            LaunchState(name, LaunchStage.Start, "Installing the GPU driver this phone needs"),
-                        )
-                        val error = dev.auroxion.distros.data.GpuSetup.install(name, gpuPlan, applicationContext)
-                        gpuNote = if (error == null)
-                            "GPU driver: the container now has the PanVK driver for this phone's GPU."
-                        else "GPU driver: not installed ($error)"
-                    }
-                }.onFailure { gpuNote = "GPU driver: the check itself failed (${it.message ?: "unknown"})" }
+                val gpuNote = gpuNotes(name)
 
                 // 6. Desktop. The image's own `desktop` command wins, because that is
                 // what he types in the distro's terminal. Then a zygone unit, if the
@@ -1016,6 +994,42 @@ class LaunchService : Service() {
      * desktop is not a mystery: the container asked for VirGL or PulseAudio and
      * Droidspaces could not find their sockets.
      */
+    /**
+     * The GPU-side notes for one launch: the container user's access to the GPU node,
+     * sudo for that user, and the container's own Vulkan driver when this phone has a
+     * package for it. Kept out of the launch coroutine so that body stays small enough
+     * for the compiler, and because each part reports itself separately.
+     */
+    private suspend fun gpuNotes(name: String): String {
+        val prefs = getSharedPreferences("distros", 0)
+        var gpuNote = ""
+                    // The desktop user and the GPU node, before the desktop starts: the node
+                    // is root:<gpu gid> 0660, and a regular account is in neither.
+                    val gpuUser = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_user_$name") ?: "root"
+                    val gpuAccess = runCatching {
+                        DesktopLauncher.ensureGpuAccess(name, gpuUser)
+                    }.getOrNull()
+                    if (gpuAccess != null) gpuNote = "GPU access: $gpuAccess"
+                    val sudoLine = runCatching { DesktopLauncher.ensureSudo(name, gpuUser) }.getOrNull()
+                    if (sudoLine != null) gpuNote = (if (gpuNote.isBlank()) "" else gpuNote + " ") + "sudo: $sudoLine"
+                    runCatching {
+                        val gpuContainer = dev.auroxion.distros.data.GpuSetup.container(name)
+                        val gpuPlan = dev.auroxion.distros.data.GpuSetup.plan(
+                            dev.auroxion.distros.data.GpuSetup.device(), gpuContainer,
+                        )
+                        if (gpuPlan.install) {
+                            Registry.launch(
+                                LaunchState(name, LaunchStage.Start, "Installing the GPU driver this phone needs"),
+                            )
+                            val error = dev.auroxion.distros.data.GpuSetup.install(name, gpuPlan, applicationContext)
+                            gpuNote = if (error == null)
+                                "GPU driver: the container now has the PanVK driver for this phone's GPU."
+                            else "GPU driver: not installed ($error)"
+                        }
+                    }.onFailure { gpuNote = "GPU driver: the check itself failed (${it.message ?: "unknown"})" }
+        return gpuNote
+    }
+
     private fun notesFor(log: String): String {
         val notes = mutableListOf<String>()
         if (log.contains("VirGL: socket not found", ignoreCase = true)) {
