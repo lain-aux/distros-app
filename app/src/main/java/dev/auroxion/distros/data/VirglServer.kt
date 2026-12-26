@@ -67,10 +67,11 @@ object VirglServer {
                 Phase.Listening ->
                     if (socketAt == SOCKET) "Listening on $SOCKET${if (pid.isNotBlank()) " (pid $pid)" else ""}"
                     else "Listening on $socketAt, linked to the path Droidspaces reads"
-                Phase.NoSocket -> if (termux)
-                    "Termux's server is running (pid $pid) but nothing is listening on $SOCKET"
-                else
-                    "Running (pid ${pid.ifBlank { "unknown" }}) but nothing is listening on $SOCKET"
+                Phase.NoSocket -> when {
+                    termux -> "Termux's VirGL server is running (pid $pid) but has no socket at $SOCKET"
+                    ours -> "The app's own VirGL server is running (pid ${pid.ifBlank { "unknown" }}) but has no socket at $SOCKET"
+                    else -> "Something holds $SOCKET (pid ${pid.ifBlank { "unknown" }}) but the socket file is not there"
+                }
                 Phase.Failed -> "It did not come up"
             }
 
@@ -81,7 +82,7 @@ object VirglServer {
                 Phase.NotRunning -> "Droidspaces reads $SOCKET when it starts a container, so the app starts this first."
                 Phase.Starting -> ""
                 Phase.Listening -> "Droidspaces bridges it into the container at /tmp/.virgl_test when the container starts."
-                Phase.NoSocket -> "Its own output is below. A server that cannot bind the socket leaves the desktop on software rendering."
+                Phase.NoSocket -> "Its own output is below. A server with no socket leaves the desktop on software rendering, so the next launch replaces it."
                 Phase.Failed -> "Its own output is below."
             }
     }
@@ -129,9 +130,10 @@ object VirglServer {
             r.contains("__REAL__") -> null
             r.contains("__SYMLINK__") ->
                 "Only a link to the app's own copy is at $link, not Termux's package. " +
-                    "VirGL needs the real one: in Termux run `pkg install x11-repo`, then `pkg install virglrenderer-android`."
+                    "The app's own server is what a launch uses, so this is not needed."
             else ->
-                "Termux does not have the VirGL server. In Termux run `pkg install x11-repo`, then `pkg install virglrenderer-android`."
+                "Termux's VirGL package is not installed. The app carries its own server, so a launch does not need it; " +
+                    "this line is only here so the Termux path is known to be empty."
         }
     }
 
@@ -177,12 +179,13 @@ object VirglServer {
         // really is decides which it is.
         val ourLib = binaryPath(context)
         // The listener's own executable says whose it is; with no listener there is
-        // nothing running, whatever a process name might suggest.
-        val termuxIsOurs = listener.isNotBlank() && (
-            listenerExe == ourLib ||
-                listenerExe == "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
-            )
-        ours = if (listener.isNotBlank() && termuxIsOurs) termux else ""
+        // nothing running, whatever a process name might suggest. A server left over
+        // from an earlier install has a deleted path as its executable, and it is
+        // still ours: matching only the current install's path called that one
+        // Termux's, so the app left it alone and started nothing.
+        val listenerIsOurs = listenerExe.contains("libvirglserver.so")
+        val listenerIsTermux = !listenerIsOurs && listenerExe.contains("virgl_test_server_android")
+        ours = if (listener.isNotBlank() && listenerIsOurs) termux else ""
         val running = listener.isNotBlank()
         val phase = when {
             !present -> Phase.Missing
@@ -194,8 +197,8 @@ object VirglServer {
         return State(
             phase = phase,
             pid = ours.ifBlank { termux },
-            ours = ours.isNotBlank() || termuxIsOurs,
-            termux = termux.isNotBlank() && !termuxIsOurs,
+            ours = ours.isNotBlank() || listenerIsOurs,
+            termux = listenerIsTermux,
             socket = socket,
             socketAt = when {
                 socket && link.isNotBlank() -> link
@@ -209,6 +212,15 @@ object VirglServer {
             },
         )
     }
+
+    /** What the server itself printed, without the probe's own markers. */
+    private fun serverLines(out: String): String =
+        out.substringAfter("__LOG__", "")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.startsWith("__") }
+            .joinToString("\n")
+            .trim()
 
     /**
      * The server's own words, and nothing else. The two logs are read together and
@@ -248,6 +260,24 @@ object VirglServer {
         }
         if (now.phase == Phase.Missing) return now
 
+        // A server that is running but holds no socket file is worse than none: it
+        // keeps the kernel's record of the path, so the next bind sees an address
+        // that is already taken and no desktop can ever connect. That is what a
+        // server left behind by an earlier install of this app looks like. It is
+        // replaced, not reused.
+        if (now.phase == Phase.NoSocket && !now.termux) {
+            Shell.su(
+                "pkill -f '$MATCH' 2>/dev/null; i=0; while pgrep -f '$MATCH' >/dev/null 2>&1 && [ \$i -lt 25 ]; do sleep 0.2; i=\$((i+1)); done; " +
+                    "rm -f '$SOCKET'",
+                20_000,
+            )
+            Journal.record(
+                "VirGL server: replaced a server that was running without a socket",
+                0,
+                now.line + " · its pid was stopped and $SOCKET cleared before starting a fresh one",
+            )
+        }
+
         // Start it the way Droidspaces would, from the path Droidspaces starts it
         // from, when the link is in place: one program, one path, one process.
         val link = "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
@@ -262,18 +292,34 @@ object VirglServer {
         val first = Shell.su(
             "mkdir -p '$SOCKET_DIR' && chmod 0777 '$SOCKET_DIR' && rm -f '$SOCKET' && " +
                 "cd '$libDir' && export TMPDIR='$SOCKET_DIR' HOME='$SOCKET_DIR' LD_LIBRARY_PATH='$libDir' && " +
-                "nohup '$bin' --socket-path '$SOCKET' >$LOG 2>&1 & " +
+                ": > $LOG && " +
+                // setsid where the phone has it: the server has to outlive the shell
+                // that starts it, and nohup alone leaves it in the su session's
+                // process group.
+                "( if command -v setsid >/dev/null 2>&1; then setsid '$bin' --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & " +
+                "else nohup '$bin' --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & fi; echo \$! > /data/local/tmp/distros-virgl.pid ) ; " +
                 "i=0; while [ ! -S '$SOCKET' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
+                "echo __PID__\$(cat /data/local/tmp/distros-virgl.pid 2>/dev/null); " +
                 "if [ -S '$SOCKET' ]; then echo __SOCK__yes; else echo __SOCK__no; fi; " +
-                "tail -n 12 $LOG 2>/dev/null",
+                "p=\$(cat /data/local/tmp/distros-virgl.pid 2>/dev/null); " +
+                "if [ -n \"\$p\" ] && kill -0 \"\$p\" 2>/dev/null; then echo __ALIVE__yes; else echo __ALIVE__no; fi; " +
+                "echo __LOG__; head -n 20 $LOG 2>/dev/null",
             waitMs.toLong() + 20_000,
         )
         if (first.output.contains("__SOCK__yes")) {
             lastFailure = null
             lastLog = ""
-            Journal.record("VirGL server listening on $SOCKET", 0, first.output.lines().lastOrNull().orEmpty())
+            Journal.record("VirGL server listening on $SOCKET", 0, serverLines(first.output))
             return state(context)
         }
+        val firstWords = serverLines(first.output)
+        val firstAlive = first.output.contains("__ALIVE__yes")
+        Journal.record(
+            "VirGL server did not listen on its first try",
+            1,
+            (if (firstAlive) "the process is still alive" else "the process had already exited") +
+                (if (firstWords.isBlank()) "; it printed nothing" else ": " + firstWords.take(400)),
+        )
 
         // Second attempt: bind where root certainly can, then link the path
         // Droidspaces stats. A symlink is followed by stat and by bind-mount, so the
@@ -281,12 +327,13 @@ object VirglServer {
         val fallbackDir = FALLBACK.substringBeforeLast('/')
         val second = Shell.su(
             "mkdir -p '$fallbackDir' && chmod 0777 '$fallbackDir' && rm -f '$FALLBACK' && " +
-                "cd '$libDir' && LD_LIBRARY_PATH='$libDir' nohup '$bin' --socket-path '$FALLBACK' >$FALLBACK_LOG 2>&1 & " +
+                "cd '$libDir' && : > $FALLBACK_LOG && " +
+                "LD_LIBRARY_PATH='$libDir' nohup '$bin' --socket-path '$FALLBACK' </dev/null >$FALLBACK_LOG 2>&1 & " +
                 "i=0; while [ ! -S '$FALLBACK' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
                 "if [ -S '$FALLBACK' ]; then mkdir -p '$SOCKET_DIR' && ln -sfn '$FALLBACK' '$SOCKET' && " +
                 "if [ -S '$SOCKET' ]; then echo __LINKED__yes; else echo __LINKED__no; fi; " +
                 "else echo __LINKED__no; fi; " +
-                "tail -n 12 $FALLBACK_LOG 2>/dev/null",
+                "echo __LOG__; head -n 20 $FALLBACK_LOG 2>/dev/null",
             waitMs.toLong() + 20_000,
         )
         if (second.output.contains("__LINKED__yes")) {

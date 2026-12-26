@@ -424,8 +424,8 @@ class LaunchService : Service() {
                 }.getOrElse { it.message ?: "the Termux state could not be read" }
                 Journal.record(
                     "virgl server for '$name'",
-                    if (serverNote == null) 0 else 1,
-                    serverNote ?: "Termux's own VirGL package is installed",
+                    0,
+                    serverNote ?: "Termux's own VirGL package is installed at the path Droidspaces reads",
                 )
                 Journal.record(
                     "graphics for '$name': asked ${graphics.asked.label}, using ${graphics.resolved.label}",
@@ -659,6 +659,26 @@ class LaunchService : Service() {
                     units.isNotEmpty() -> DesktopLauncher.Plan(null, overrideUser, "the image's zygone unit")
                     else -> runCatching { DesktopLauncher.discover(name) }
                         .getOrDefault(DesktopLauncher.Plan(null, overrideUser, "nothing found"))
+                }
+
+                // A command set on the distro's screen is used exactly as written, so
+                // when it is not in the container that is the whole answer: say which
+                // field it came from and what it is missing, instead of starting a path
+                // that cannot run and reporting the shell's error afterwards.
+                if (overrideCommand != null && overrideCommand.startsWith("/")) {
+                    val there = runCatching {
+                        Shell.su("${Ds.BIN} --name='$name' run 'test -x $overrideCommand && echo yes || echo no'", 20_000)
+                            .output.contains("yes")
+                    }.getOrDefault(true)
+                    if (!there) {
+                        return@launch failed(
+                            name,
+                            LaunchStage.Desktop,
+                            "The command set for $name on its own screen is $overrideCommand, and there is no such executable in the container.\n\n" +
+                                "That field is used exactly as written, so it needs the real path: the desktop's own start command as it is inside this container. " +
+                                "Clear it to let the app look for a desktop instead.",
+                        )
+                    }
                 }
 
                 var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")

@@ -41,10 +41,20 @@ object DesktopLauncher {
         Recipe("/usr/bin/labwc", "labwc", false),
         Recipe("/usr/bin/weston", "Weston", false),
         Recipe("/usr/bin/cage", "cage", false),
+        // ztOS's ztMETRO shell, the first desktop here that is neither Phosh nor one
+        // of zygone's own units. Its image installs it in /usr/local/bin.
+        Recipe("/usr/local/bin/ztmetro", "ztMETRO", false),
     )
+
+    /** Where a session binary may live. Images put their own in /usr/local/bin, which
+     * is not always on the PATH of a non-login run, so each recipe is looked for in
+     * all three rather than at one hardcoded path. */
+    private val BIN_DIRS = listOf("/usr/local/bin", "/usr/bin", "/bin")
 
     /** Scripts an image ships for itself, tried after the desktops above. */
     private val SCRIPTS = listOf(
+        "/usr/local/bin/desktop",
+        "/usr/bin/desktop",
         "/usr/local/bin/start-desktop",
         "/usr/local/bin/start-desktop.sh",
         "/usr/local/bin/desktop.sh",
@@ -73,7 +83,8 @@ object DesktopLauncher {
     /** Everything the probe looks for, in the order it looks, for the message
      * that says a container has no desktop at all. */
     val LOOKED_FOR: List<String> =
-        listOf("/usr/bin/phoc") + RECIPES.map { it.path } + SCRIPTS
+        listOf("/usr/local/bin/phoc", "/usr/bin/phoc") +
+            RECIPES.map { it.path } + SCRIPTS
 
     /**
      * Finds the desktop this container actually has, in the order that matters:
@@ -121,8 +132,11 @@ object DesktopLauncher {
             if (onPath != null) {
                 return Plan(onPath, user, "the image's ${recipe.label}, on PATH as $onPath", recipe.label)
             }
-            if (Shell.su("${Ds.BIN} --name='$name' run 'test -x ${recipe.path}'", 20_000).ok) {
-                return Plan(recipe.path, user, "the image's ${recipe.label}, ${recipe.path}", recipe.label)
+            for (dir in BIN_DIRS) {
+                val path = "$dir/$base"
+                if (Shell.su("${Ds.BIN} --name='$name' run 'test -x $path'", 20_000).ok) {
+                    return Plan(path, user, "the image's ${recipe.label}, $path", recipe.label)
+                }
             }
         }
         for (script in SCRIPTS) {
