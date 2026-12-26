@@ -297,14 +297,22 @@ object DesktopLauncher {
         val out = Shell.su(
             "${Ds.BIN} --name='$name' ${userArg}run 'mkdir -p \"$home/.cache/glycin\" \"$home/.cache/fontconfig\" 2>/dev/null && " +
                 "touch \"$home/.cache/glycin/.probe\" 2>/dev/null && echo __CACHEOK__ || echo __CACHEFAIL__; " +
-                "command -v bwrap >/dev/null 2>&1 || { echo __NOBWRAP__; exit 0; }; " +
-                "bwrap --unshare-all --dev-bind / / true >/tmp/bwrap-probe.log 2>&1; echo \"__RC__\$?\"; " +
+                // By absolute path, not by PATH: under a non-login run the PATH can miss
+                // /usr/bin, and "bwrap not installed" was reported for a container where
+                // bwrap was there and glycin was running it.
+                "B=; for p in /usr/bin/bwrap /bin/bwrap /usr/local/bin/bwrap /usr/sbin/bwrap; do " +
+                "[ -x \"\$p\" ] && B=\$p && break; done; " +
+                "[ -n \"\$B\" ] || B=\$(command -v bwrap 2>/dev/null); " +
+                "if [ -z \"\$B\" ]; then echo __NOBWRAP__; exit 0; fi; echo __BWRAP__\$B; " +
+                "\"\$B\" --unshare-all --dev-bind / / true >/tmp/bwrap-probe.log 2>&1; echo \"__RC__\$?\"; " +
                 "head -n 3 /tmp/bwrap-probe.log; " +
                 "unshare -U true >/tmp/unshare-probe.log 2>&1; echo \"__URC__\$?\"; " +
                 "head -n 2 /tmp/unshare-probe.log'",
             40_000,
         ).output
         val cacheOk = out.contains("__CACHEOK__")
+        val bwrapPath = out.lines().map { it.trim() }.firstOrNull { it.startsWith("__BWRAP__") }
+            ?.removePrefix("__BWRAP__").orEmpty()
         val rc = Regex("__RC__([0-9]+)").find(out)?.groupValues?.get(1)?.toIntOrNull()
         // The plain user-namespace call on its own, so the journal says whether the
         // kernel refuses the namespace or bwrap fails for its own reasons.
@@ -357,7 +365,8 @@ object DesktopLauncher {
         Journal.record(
             "loader probe for '$name' as $user",
             if (cacheOk && bwrap != false) 0 else 1,
-            "cache " + (if (cacheOk) "writable" else "NOT writable") + " · bwrap " +
+            "cache " + (if (cacheOk) "writable" else "NOT writable") + " · bwrap" +
+                (if (bwrapPath.isNotBlank()) " at $bwrapPath" else "") + " " +
                 when (bwrap) {
                     true -> "works"
                     false -> "cannot unshare (exit $rc) " + why

@@ -372,14 +372,11 @@ class LaunchService : Service() {
                 // is set before the start, not after: the app flips that one
                 // documented key itself and reads the file back.
                 var virglNote = ""
-                if (!attachOnly && graphics.needsDroidspacesVirgl && graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
-                    // Written now, before anything starts the container: Droidspaces
-                    // reads the key at start. It is written even when a container is
-                    // already up, because this launch starts or restarts it; the
-                    // socket check after the desktop says whether it really took.
-                    // The server itself, started here rather than left to Droidspaces: its
-                    // own start step looks for the binary at the Termux path and gives up
-                    // when it cannot see it, which is what left this launch on the CPU.
+                // The server, whenever this launch resolves to VirGL. It used to sit
+                // inside the block that flips Droidspaces' own enable_virgl key, so on a
+                // container where that key was already on, nothing started it and nothing
+                // said so: that is why the log had no "listening" and no "not listening".
+                if (!attachOnly && graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
                     val server = runCatching {
                         dev.auroxion.distros.data.VirglServer.ensureRunning(applicationContext)
                     }.getOrNull()
@@ -388,13 +385,20 @@ class LaunchService : Service() {
                             "VirGL server for '$name' is not listening",
                             1,
                             (server?.line ?: "the start was not attempted") + " · " +
-                                server?.log?.take(300).orEmpty(),
+                                server?.log?.take(400).orEmpty(),
                         )
+                        virglNote = "The VirGL server is not listening, so this desktop draws on the CPU: " +
+                            (server?.line ?: "the start was not attempted")
                     } else {
                         Journal.record("VirGL server listening before the container start", 0, server.line)
+                        virglNote = "The VirGL server is listening: " + server.line
                     }
+                }
+                if (!attachOnly && graphics.needsDroidspacesVirgl && graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                    // Written before anything starts the container: Droidspaces reads the
+                    // key at start.
                     val error = dev.auroxion.distros.data.Graphics.setVirgl(name, true, requireStopped = false)
-                    virglNote = if (error == null)
+                    virglNote = (if (virglNote.isBlank()) "" else virglNote + " ") + if (error == null)
                         "Droidspaces' VirGL was off for this container; the app turned it on and the config reads back enable_virgl=true."
                     else
                         "Droidspaces' VirGL could not be turned on ($error), so this launch draws in software."
