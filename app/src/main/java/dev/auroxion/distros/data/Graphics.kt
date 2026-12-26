@@ -318,7 +318,14 @@ object Graphics {
     /** The environment that makes the mode real on the compositor's process. */
     fun env(mode: Mode): List<Pair<String, String>> = when (mode) {
         // Droidspaces' VirGL toggle sets exactly this in the container.
-        Mode.VirGL -> listOf("GALLIUM_DRIVER" to "virpipe")
+        // Both, because they steer different layers: GALLIUM_DRIVER picks the gallium
+        // driver, and MESA_LOADER_DRIVER_OVERRIDE is what EGL's driver selection reads,
+        // which is the one wlroots uses. Without the second, wlroots quietly falls back
+        // to pixman and the compositor asserts on a non-GLES2 renderer.
+        Mode.VirGL -> listOf(
+            "GALLIUM_DRIVER" to "virpipe",
+            "MESA_LOADER_DRIVER_OVERRIDE" to "virpipe",
+        )
         // Droidspaces' own Turnip steps name these two.
         Mode.Turnip -> listOf(
             "MESA_LOADER_DRIVER_OVERRIDE" to "kgsl",

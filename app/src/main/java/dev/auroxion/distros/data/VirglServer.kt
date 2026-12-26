@@ -373,6 +373,60 @@ if [ -S /tmp/.virgl_test ]; then echo "RESULT=linked"; else echo "RESULT=failed"
         return line
     }
 
+    /**
+     * Whether a GL context can actually be made in the container, and mesa's own words
+     * when it cannot.
+     *
+     * wlroots does not say why it fell back to pixman, so this asks directly: is the
+     * DRI module that carries virgl/virpipe on this distro present, and does an EGL
+     * probe binary open a display and make a context. When no probe binary is
+     * installed, that is said rather than guessed at.
+     */
+    suspend fun glProbe(name: String): String {
+        val script = """
+#!/bin/sh
+mod=no
+for f in /usr/lib/dri/virtio_gpu_dri.so /usr/lib/dri/virgl_dri.so /usr/lib/dri/virtio-gpu_dri.so; do
+  [ -e "${'$'}f" ] && mod="yes:${'$'}f"
+done
+echo "DRI_MODULE=${'$'}mod"
+export GALLIUM_DRIVER=virpipe MESA_LOADER_DRIVER_OVERRIDE=virpipe EGL_LOG_LEVEL=debug LIBGL_DEBUG=verbose
+if command -v eglinfo >/dev/null 2>&1; then
+  echo "PROBE=eglinfo"
+  eglinfo -B 2>&1 | head -n 30
+elif command -v es2_info >/dev/null 2>&1; then
+  echo "PROBE=es2_info"
+  es2_info 2>&1 | head -n 30
+elif command -v glxinfo >/dev/null 2>&1; then
+  echo "PROBE=glxinfo"
+  glxinfo -B 2>&1 | head -n 30
+else
+  echo "PROBE=none"
+fi
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val path = "/tmp/.distros-gl-probe.sh"
+        Shell.su("${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > $path; chmod 700 $path'", 40_000)
+        val out = Shell.su("${Ds.BIN} --name='$name' run 'sh $path'", 90_000).output.trim()
+        val module = out.lines().firstOrNull { it.startsWith("DRI_MODULE=") }?.removePrefix("DRI_MODULE=") ?: "no"
+        val probe = out.lines().firstOrNull { it.startsWith("PROBE=") }?.removePrefix("PROBE=") ?: "none"
+        val body = out.lines().filterNot { it.startsWith("DRI_MODULE=") || it.startsWith("PROBE=") }
+            .joinToString("\n").trim()
+        val line = when {
+            probe == "none" && module == "no" ->
+                "the container has no DRI module for virgl and no EGL probe binary, so nothing here can make a GL context; the desktop will use pixman"
+            probe == "none" ->
+                "the container has the DRI module ($module) but no EGL probe binary (eglinfo/es2_info), so the context was not tested here"
+            else -> "probe $probe, DRI module $module" + (if (body.isBlank()) ", and it printed nothing" else "")
+        }
+        Journal.record(
+            "GL context in '$name'",
+            if (probe != "none" && module != "no") 0 else 1,
+            line + (if (body.isBlank()) "" else "\n" + body.take(900)),
+        )
+        return line
+    }
+
     /** One shell, for the refresh path: stops the app's server if it is up. The
      * pattern only matches this app's own binary, so a Termux-started server is
      * never touched. */
