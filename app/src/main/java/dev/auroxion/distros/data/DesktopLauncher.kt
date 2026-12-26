@@ -377,6 +377,53 @@ object DesktopLauncher {
     }
 
     /**
+     * Whether the desktop user can open the GPU node, and making it so when it cannot.
+     *
+     * Droidspaces hands the container /dev/mali0 as crw-rw---- root:droidspaces-gpu
+     * (gid 786 on his phone). A desktop running as a regular account is neither root
+     * nor in that group, so open() returns EACCES and PanVK prints "failed to open
+     * kbase device". The fix is the ordinary Unix one, done inside the container
+     * before the desktop starts: make sure a group with that gid exists, put the
+     * desktop user in it, and then prove it by opening the node as that user.
+     */
+    suspend fun ensureGpuAccess(name: String, user: String): String? {
+        if (user == "root") return null
+        val script = """
+n=/dev/mali0
+[ -e "${'$'}n" ] || { echo __NONODE__; exit 0; }
+gid=${'$'}(stat -c %g "${'$'}n" 2>/dev/null)
+[ -n "${'$'}gid" ] || { echo __NOGID__; exit 0; }
+gname=${'$'}(getent group "${'$'}gid" 2>/dev/null | cut -d: -f1)
+if [ -z "${'$'}gname" ]; then
+  gname=droidspaces-gpu
+  addgroup -g "${'$'}gid" "${'$'}gname" 2>/dev/null || groupadd -g "${'$'}gid" "${'$'}gname" 2>/dev/null
+  gname=${'$'}(getent group "${'$'}gid" 2>/dev/null | cut -d: -f1)
+fi
+[ -n "${'$'}gname" ] || { echo __NOGROUP__; exit 0; }
+addgroup "$user" "${'$'}gname" 2>/dev/null || usermod -aG "${'$'}gname" "$user" 2>/dev/null || true
+in=${'$'}(id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -cx "${'$'}gname")
+opened=${'$'}(su "$user" -c 'exec 3<>/dev/mali0 && echo yes' 2>/dev/null)
+echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d | sh'",
+            40_000,
+        ).output
+        if (out.contains("__NONODE__")) return null
+        val gid = Regex("GID=([0-9]+)").find(out)?.groupValues?.get(1).orEmpty()
+        val gname = Regex("GNAME=([^ ]*)").find(out)?.groupValues?.get(1).orEmpty()
+        val opened = out.contains("OPEN=yes")
+        val line = when {
+            out.contains("__NOGROUP__") -> "The GPU node's group could not be created, so $user still cannot open /dev/mali0."
+            opened -> "$user can open /dev/mali0 (gid $gid, group $gname)."
+            else -> "$user still cannot open /dev/mali0 (gid $gid, group $gname); it is not in that group, or the node is not openable."
+        }
+        Journal.record("GPU access for '$name' as $user", if (opened) 0 else 1, line)
+        return line
+    }
+
+    /**
      * The last session's own log, asked whether the sandbox is what killed it.
      *
      * The probe asks whether bwrap can run; this asks what actually happened to a

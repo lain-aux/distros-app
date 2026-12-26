@@ -609,6 +609,13 @@ class LaunchService : Service() {
                 // pair the app has a package for. It runs with the container up, because
                 // the payload is installed inside it, and it says which source it used.
                 var gpuNote = ""
+                // The desktop user and the GPU node, before the desktop starts: the node
+                // is root:<gpu gid> 0660, and a regular account is in neither.
+                val gpuUser = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_user_$name") ?: "root"
+                val gpuAccess = runCatching {
+                    DesktopLauncher.ensureGpuAccess(name, gpuUser)
+                }.getOrNull()
+                if (gpuAccess != null) gpuNote = "GPU access: $gpuAccess"
                 runCatching {
                     val gpuContainer = dev.auroxion.distros.data.GpuSetup.container(name)
                     val gpuPlan = dev.auroxion.distros.data.GpuSetup.plan(
