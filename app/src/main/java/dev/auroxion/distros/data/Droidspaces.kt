@@ -179,6 +179,32 @@ object Ds {
     suspend fun startWithBind(name: String): ShellResult =
         Shell.su("$BIN --name='$name' --bind='${Zy.GUEST}:/run/zygone' start", 120_000)
 
+    /** Where a detached start writes Droidspaces' own words. */
+    fun startLogPath(name: String): String = "/data/local/tmp/distros-start-${dirName(name)}.log"
+
+    suspend fun startLog(name: String, lines: Int = 20): String =
+        Shell.su("tail -n $lines '${startLogPath(name)}' 2>/dev/null", 20_000).output
+
+    /**
+     * A start that does not hold the caller open.
+     *
+     * `droidspaces start` blocks until the container is up, and on this phone that
+     * has taken longer than two minutes. Holding a launch service open for it means
+     * the start is torn down with the service if Android stops it. Started detached,
+     * the start finishes on its own, its output is a file, and the caller only polls
+     * Droidspaces' own state for the answer.
+     */
+    suspend fun startDetached(name: String, withBind: Boolean): ShellResult {
+        val args = "--name='$name'" + (if (withBind) " --bind='${Zy.GUEST}:/run/zygone'" else "") + " start"
+        val log = startLogPath(name)
+        return Shell.su(
+            "rm -f '$log'; " +
+                "if command -v setsid >/dev/null 2>&1; then setsid $BIN $args >'$log' 2>&1 </dev/null & " +
+                "else nohup $BIN $args >'$log' 2>&1 </dev/null & fi; echo started",
+            30_000,
+        )
+    }
+
     suspend fun stop(name: String): ShellResult = Shell.su("$BIN --name='$name' stop", 60_000)
 
     suspend fun config(name: String): Map<String, String> {
@@ -199,6 +225,12 @@ object Ds {
      * Read from the config file itself, not from the parsed map: Droidspaces can
      * write one bind_mounts line per mount, and a map keeps only the last one.
      */
+    /** Whether zygone's socket exists inside the container, which is what a desktop
+     * needs before it can be started at all. */
+    suspend fun guestSocket(name: String): Boolean =
+        Shell.su("${BIN} --name='$name' run 'test -S /run/zygone/wayland-0 && echo yes || echo no'", 25_000)
+            .output.contains("yes")
+
     suspend fun hasZygoneBind(name: String): Boolean =
         Shell.su("grep -q '/run/zygone' '${configPath(name)}' 2>/dev/null && echo yes || echo no")
             .output.contains("yes")

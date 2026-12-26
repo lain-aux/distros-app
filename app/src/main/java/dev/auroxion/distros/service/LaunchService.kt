@@ -524,8 +524,8 @@ class LaunchService : Service() {
                                         "Droidspaces keeps that bind in its settings afterwards",
                                 )
                                 Ds.stop(name)
-                                val r = Ds.startWithBind(name)
-                                if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
+                                val why = startAndWait(name, withBind = true)
+                                if (why != null) return@launch failed(name, LaunchStage.Start, why)
                             }
                             wasRunning -> Registry.launch(LaunchState(name, LaunchStage.Start, "Already running, with zygone's folder bound in"))
                             else -> {
@@ -537,8 +537,8 @@ class LaunchService : Service() {
                                     )
                                 )
                                 notify(buildNotification(name, "Starting the container", showActions = false))
-                                val r = if (hasZygoneBind) Ds.startWithZygoneBind(name) else Ds.startWithBind(name)
-                                if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
+                                val why = startAndWait(name, withBind = !hasZygoneBind)
+                                if (why != null) return@launch failed(name, LaunchStage.Start, why)
                             }
                         }
                         val nowBound = runCatching { Ds.hasZygoneBind(name) }.getOrDefault(false)
@@ -615,8 +615,8 @@ class LaunchService : Service() {
                                 "its settings had no /run/zygone, so it is restarted once with --bind ${Zy.GUEST}:/run/zygone",
                             )
                             Ds.stop(name)
-                            val r = Ds.startWithBind(name)
-                            if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
+                            val why = startAndWait(name, withBind = true)
+                            if (why != null) return@launch failed(name, LaunchStage.Start, why)
                         }
 
                         else -> {
@@ -628,8 +628,8 @@ class LaunchService : Service() {
                                 )
                             )
                             notify(buildNotification(name, "Starting the container", showActions = false))
-                            val r = if (hasZygoneBind) Ds.startWithZygoneBind(name) else Ds.startWithBind(name)
-                            if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
+                            val why = startAndWait(name, withBind = !hasZygoneBind)
+                            if (why != null) return@launch failed(name, LaunchStage.Start, why)
                             stayedUp(name)?.let { return@launch failed(name, LaunchStage.Start, it) }
                         }
                     }
@@ -701,14 +701,8 @@ class LaunchService : Service() {
                     }
                     Registry.launch(LaunchState(name, LaunchStage.Desktop, "Waiting for the container's init"))
                     notify(buildNotification(name, "Waiting for the container", showActions = false))
-                    var waited = 0
-                    while (waited < 60 && !Ds.isRunning(name)) {
-                        delay(1_000)
-                        waited++
-                    }
-                    if (!Ds.isRunning(name)) {
-                        return@launch failed(name, LaunchStage.Desktop, "The container did not stay up, so no desktop could start in it.")
-                    }
+                    val notReady = awaitDesktopReady(name)
+                    if (notReady != null) return@launch failed(name, LaunchStage.Desktop, notReady)
                     if (plan.command == null) {
                         Journal.record(
                             "desktop probe for '$name': nothing found",
@@ -1031,8 +1025,15 @@ class LaunchService : Service() {
                     )
                 )
                 notify(buildNotification(name, "The desktop is up", showActions = true))
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                // The service was destroyed, or a newer launch replaced this one.
+                // onDestroy already says so with the stage that was really running;
+                // reporting it again from here as a Preflight failure is how a
+                // cancelled launch read as "failed at Preflight" while the container
+                // was up and the failure had nothing to do with preflight.
+                throw c
             } catch (t: Throwable) {
-                failed(name, Reasons.describe(t))
+                failed(name, Registry.launches.value[name]?.stage ?: LaunchStage.Preflight, Reasons.describe(t))
             } finally {
                 stopForeground(STOP_FOREGROUND_DETACH)
                 stopSelf()
@@ -1080,6 +1081,61 @@ class LaunchService : Service() {
                         }
                     }.onFailure { gpuNote = "GPU driver: the check itself failed (${it.message ?: "unknown"})" }
         return gpuNote
+    }
+
+    /**
+     * Ready for a desktop means two things, and a container that is already up is
+     * ready at once: Droidspaces says it is running, and the socket this launch will
+     * connect to exists inside it. Waiting on a container that was up the whole time
+     * is how a retry reported "waiting for init" and then failed against a healthy
+     * container.
+     *
+     * Returns null when ready, or what is wrong when it is not.
+     */
+    /**
+     * Starts a container without holding the launch open for the whole boot, and
+     * waits for Droidspaces' own answer.
+     *
+     * The start itself is detached: if Android stops this service mid-boot, the
+     * container still comes up, and the next launch finds it running instead of
+     * failing against a container that was never actually broken. Returns null when
+     * it is up, or what to tell him when it is not.
+     */
+    private suspend fun startAndWait(name: String, withBind: Boolean): String? {
+        val asked = Ds.startDetached(name, withBind)
+        if (!asked.ok) return "Droidspaces could not be asked to start $name: ${asked.output.take(300)}"
+        var waited = 0
+        while (waited < 240) {
+            delay(2_000)
+            waited += 2
+            if (runCatching { Ds.isRunning(name) }.getOrDefault(false)) return null
+            if (waited % 20 == 0) {
+                Registry.launch(LaunchState(name, LaunchStage.Start, "Starting the container (${waited}s)"))
+                notify(buildNotification(name, "Starting the container (${waited}s)", showActions = false))
+            }
+        }
+        val log = runCatching { Ds.startLog(name) }.getOrDefault("")
+        return "Droidspaces did not bring $name up within 240 seconds." +
+            (if (log.isBlank()) "" else "\n\nIts own output:\n" + log.trim().take(600))
+    }
+
+    private suspend fun awaitDesktopReady(name: String): String? {
+        var waited = 0
+        while (waited < 60) {
+            if (!runCatching { Ds.isRunning(name) }.getOrDefault(false)) {
+                return "the container did not stay up, so no desktop could start in it"
+            }
+            if (runCatching { Ds.guestSocket(name) }.getOrDefault(false)) return null
+            delay(1_000)
+            waited++
+        }
+        val up = runCatching { Ds.isRunning(name) }.getOrDefault(false)
+        return if (up) {
+            "the container is running, but zygone's socket never appeared at /run/zygone/wayland-0 inside it " +
+                "within 60 seconds, so a compositor would have nothing to connect to"
+        } else {
+            "the container did not stay up, so no desktop could start in it"
+        }
     }
 
     private fun notesFor(log: String): String {
@@ -1318,7 +1374,7 @@ class LaunchService : Service() {
             Registry.fail(
                 name,
                 "The launch was stopped before it finished (the service was destroyed at " +
-                    "${state.stage.label}). Droidspaces reports no container running for it.",
+                    "${state.stage.label}). Whatever it had started may still be running: open the container's screen to see its state before starting again.",
             )
         }
         scope.cancel()

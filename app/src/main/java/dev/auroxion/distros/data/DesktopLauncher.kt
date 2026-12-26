@@ -1,5 +1,7 @@
 package dev.auroxion.distros.data
 
+import kotlinx.coroutines.delay
+
 /**
  * How a distro's desktop gets started inside the container.
  *
@@ -400,45 +402,70 @@ object DesktopLauncher {
      */
     suspend fun ensureSudo(name: String, user: String): String? {
         if (user == "root") return null
-        val script = """
+
+        suspend fun run(script: String, timeoutMs: Long = 60_000): ShellResult =
+            Shell.su("${Ds.BIN} --name='$name' run '$script'", timeoutMs)
+
+        /** Writes a script into the container and runs it by name: none of it is
+         * interpolated into a host shell string. */
+        suspend fun putScript(path: String, body: String): Boolean {
+            val encoded = java.util.Base64.getEncoder().encodeToString(body.toByteArray())
+            return run("echo $encoded | base64 -d > $path; chmod 700 $path", 40_000).ok
+        }
+
+        // sudo is the image's to ship. The app does not install packages: no network,
+        // no package manager, nothing changed in a container that lacks it.
+        if (!run("command -v sudo >/dev/null 2>&1 && echo yes || echo no", 40_000).output.contains("yes")) {
+            // A note in the log, not a problem on the screen: an image without sudo is
+            // a fact about the image, the launch carries on, and nothing is changed.
+            Journal.record(
+                "sudo for '$name' as $user",
+                0,
+                "this image does not ship sudo, so no sudoers entry was written and nothing was changed",
+            )
+            return null
+        }
+
+        // The account, the groups, and the entry, then the proof: visudo parses the
+        // file, and `sudo -n true` runs as the account.
+        val sudoers = """
+#!/bin/sh
 u="$user"
 file=/etc/sudoers.d/90-distros-"${'$'}u"
-if ! command -v sudo >/dev/null 2>&1; then
-  if command -v apk >/dev/null 2>&1; then apk add --no-cache sudo >/dev/null 2>&1
-  elif command -v apt-get >/dev/null 2>&1; then apt-get update >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y sudo >/dev/null 2>&1
-  elif command -v dnf >/dev/null 2>&1; then dnf install -y sudo >/dev/null 2>&1
-  elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm sudo >/dev/null 2>&1
-  fi
-fi
-if ! command -v sudo >/dev/null 2>&1; then echo __NOSUDO__; exit 0; fi
 for g in wheel sudo; do
   if getent group "${'$'}g" >/dev/null 2>&1; then
     addgroup "${'$'}u" "${'$'}g" 2>/dev/null || usermod -aG "${'$'}g" "${'$'}u" 2>/dev/null || true
   fi
 done
 mkdir -p /etc/sudoers.d
-printf '%s ALL=(ALL) NOPASSWD: ALL
-' "${'$'}u" > "${'$'}file"
+printf '%s ALL=(ALL) NOPASSWD: ALL\n' "${'$'}u" > "${'$'}file"
 chmod 0440 "${'$'}file"
-ok=${'$'}(visudo -cf "${'$'}file" >/dev/null 2>&1 && echo yes || echo no)
-works=${'$'}(su "${'$'}u" -c 'sudo -n true' >/dev/null 2>&1 && echo yes || echo no)
-echo "SUDO=yes FILE=${'$'}ok RUNS=${'$'}works PATH=${'$'}file"
+if visudo -cf "${'$'}file" >/dev/null 2>&1; then echo FILE=yes; else echo FILE=no; fi
+if su "${'$'}u" -c 'sudo -n true' >/dev/null 2>&1; then echo RUNS=yes; else echo RUNS=no; fi
 """
-        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
-        val out = Shell.su(
-            "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d | sh'",
-            120_000,
-        ).output
-        if (out.contains("__NOSUDO__")) {
-            Journal.record("sudo for '$name': not installed and could not be installed", 1, "no sudo binary after the attempt")
-            return "sudo is not installed in this container and could not be installed (no package manager, or no network)."
+        if (!putScript("/tmp/.distros-sudo-sudoers.sh", sudoers)) {
+            val line = "the sudoers script could not be written inside the container"
+            Journal.record("sudo for '$name' as $user", 1, line)
+            return "sudo is not set up: $line."
         }
-        val fileOk = out.contains("FILE=yes")
-        val runs = out.contains("RUNS=yes")
+        val r = run("sh /tmp/.distros-sudo-sudoers.sh", 180_000)
+        if (r.timedOut) {
+            val line = "the sudoers step did not answer within 180 seconds, so whether sudo works is unknown; the file may or may not be in place"
+            Journal.record("sudo for '$name' as $user", 1, line)
+            return "sudo: $line."
+        }
+        if (!r.output.contains("FILE=")) {
+            val line = "the sudoers step answered nothing usable" +
+                (if (r.output.isBlank()) "" else ": " + r.output.take(200).trim())
+            Journal.record("sudo for '$name' as $user", 1, line)
+            return "sudo: $line."
+        }
+        val fileOk = r.output.contains("FILE=yes")
+        val runs = r.output.contains("RUNS=yes")
         val line = when {
-            fileOk && runs -> "sudo works for $user without a password (NOPASSWD entry, visudo parsed it)."
-            !fileOk -> "The sudoers entry for $user did not parse, so sudo is not set up."
-            else -> "The sudoers entry is in place but sudo -n still fails for $user."
+            fileOk && runs -> "sudo works for $user without a password (NOPASSWD entry, visudo parsed it, sudo -n true ran as $user)."
+            !fileOk -> "visudo rejected the sudoers entry for $user, so sudo is not set up."
+            else -> "the sudoers entry for $user parses, but sudo -n still fails for $user."
         }
         Journal.record("sudo for '$name' as $user", if (fileOk && runs) 0 else 1, line)
         return line
