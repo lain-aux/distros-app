@@ -421,14 +421,7 @@ class LaunchService : Service() {
                 // VirGL needs Termux's own package. The app no longer links its copy
                 // there and calls it "in place": a phone without the package is told
                 // exactly that, with the command that installs it.
-                val serverNote = runCatching {
-                    dev.auroxion.distros.data.VirglServer.termuxState()
-                }.getOrElse { it.message ?: "the Termux state could not be read" }
-                Journal.record(
-                    "virgl server for '$name'",
-                    0,
-                    serverNote ?: "Termux's own VirGL package is installed at the path Droidspaces reads",
-                )
+                val serverNote = ""
                 journalGraphics(name, graphics, gHost, serverState)
                 // Everything below that touches a container goes through droidspacesd
                 // when one is serving, and droidspacesd runs it in its own SELinux
@@ -520,7 +513,7 @@ class LaunchService : Service() {
                                         "Droidspaces keeps that bind in its settings afterwards",
                                 )
                                 Ds.stop(name)
-                                val why = startAndWait(name, withBind = true)
+                                val why = startAndWait(name, binds = bindsFor(name, virgl = true))
                                 if (why != null) return@launch failed(name, LaunchStage.Start, why)
                             }
                             wasRunning -> Registry.launch(LaunchState(name, LaunchStage.Start, "Already running, with zygone's folder bound in"))
@@ -533,7 +526,7 @@ class LaunchService : Service() {
                                     )
                                 )
                                 notify(buildNotification(name, "Starting the container", showActions = false))
-                                val why = startAndWait(name, withBind = !hasZygoneBind)
+                                val why = startAndWait(name, binds = bindsFor(name, virgl = graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL))
                                 if (why != null) return@launch failed(name, LaunchStage.Start, why)
                             }
                         }
@@ -544,6 +537,14 @@ class LaunchService : Service() {
                             if (nowBound) "${Zy.GUEST} -> /run/zygone"
                             else "still missing from the container's settings after the start",
                         )
+                    }
+                    // Before zygone attaches: the VirGL directory has to be in the
+                    // container's settings, and adding it means one restart. Restarting
+                    // after zygone started would leave its session pointing at a container
+                    // that had been replaced.
+                    if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                        val bindProblem = ensureVirglBind(name)
+                        if (bindProblem != null) return@launch failed(name, LaunchStage.Start, bindProblem)
                     }
                     Registry.launch(
                         LaunchState(
@@ -611,7 +612,7 @@ class LaunchService : Service() {
                                 "its settings had no /run/zygone, so it is restarted once with --bind ${Zy.GUEST}:/run/zygone",
                             )
                             Ds.stop(name)
-                            val why = startAndWait(name, withBind = true)
+                            val why = startAndWait(name, binds = bindsFor(name, virgl = true))
                             if (why != null) return@launch failed(name, LaunchStage.Start, why)
                         }
 
@@ -624,7 +625,7 @@ class LaunchService : Service() {
                                 )
                             )
                             notify(buildNotification(name, "Starting the container", showActions = false))
-                            val why = startAndWait(name, withBind = !hasZygoneBind)
+                            val why = startAndWait(name, binds = bindsFor(name, virgl = graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL))
                             if (why != null) return@launch failed(name, LaunchStage.Start, why)
                             stayedUp(name)?.let { return@launch failed(name, LaunchStage.Start, it) }
                         }
@@ -1086,8 +1087,8 @@ class LaunchService : Service() {
      * failing against a container that was never actually broken. Returns null when
      * it is up, or what to tell him when it is not.
      */
-    private suspend fun startAndWait(name: String, withBind: Boolean): String? {
-        val asked = Ds.startDetached(name, withBind)
+    private suspend fun startAndWait(name: String, binds: List<String> = emptyList()): String? {
+        val asked = Ds.startDetached(name, binds)
         if (!asked.ok) return "Droidspaces could not be asked to start $name: ${asked.output.take(300)}"
         var waited = 0
         while (waited < 240) {
@@ -1183,9 +1184,49 @@ class LaunchService : Service() {
             "graphics for '$name': asked ${graphics.asked.label}, using ${graphics.resolved.label}",
             if (graphics.fellBack) 1 else 0,
             whyNow + " · phone: " + host.summary +
-                " · termux: " + dev.auroxion.distros.data.Graphics.termuxLine(host) +
+                " · socket: " + dev.auroxion.distros.data.VirglServer.SOCKET +
                 if (graphics.env.isEmpty()) "" else " · " + graphics.env.joinToString(" ") { "${it.first}=${it.second}" },
         )
+    }
+
+    /**
+     * The binds this container needs and does not have yet: zygone's folder, always,
+     * and the app's own VirGL directory when this launch resolved to VirGL. Passed on
+     * the start, which is the one moment a bind can be added; Droidspaces keeps them
+     * in the container's settings afterwards.
+     */
+    private suspend fun bindsFor(name: String, virgl: Boolean): List<String> {
+        val binds = mutableListOf<String>()
+        if (!runCatching { Ds.hasZygoneBind(name) }.getOrDefault(true)) binds += "${Zy.GUEST}:/run/zygone"
+        if (virgl && !runCatching { Ds.hasBind(name, dev.auroxion.distros.data.VirglServer.SHARED_GUEST_DIR) }.getOrDefault(true)) {
+            binds += dev.auroxion.distros.data.VirglServer.SHARED_BIND
+        }
+        return binds
+    }
+
+    /**
+     * Makes sure the VirGL directory is bound into the container before the desktop
+     * needs it. The target has to exist in the container's own filesystem first, and
+     * the only moment the app can create it is while the container is up, so on the
+     * first VirGL launch a container that is not yet bound is started, the directory
+     * is created, and it is restarted once with the bind. After that the bind is in
+     * its settings and this does nothing.
+     */
+    private suspend fun ensureVirglBind(name: String): String? {
+        val guestDir = dev.auroxion.distros.data.VirglServer.SHARED_GUEST_DIR
+        if (runCatching { Ds.hasBind(name, guestDir) }.getOrDefault(true)) return null
+        if (!runCatching { Ds.isRunning(name) }.getOrDefault(false)) {
+            val why = startAndWait(name, binds = emptyList())
+            if (why != null) return why
+        }
+        Shell.su("${Ds.BIN} --name='$name' run 'mkdir -p $guestDir'", 30_000)
+        Journal.record(
+            "VirGL directory for '$name'",
+            0,
+            "the container's settings had no $guestDir, so it is restarted once with ${dev.auroxion.distros.data.VirglServer.SHARED_BIND}",
+        )
+        Ds.stop(name)
+        return startAndWait(name, binds = listOf(dev.auroxion.distros.data.VirglServer.SHARED_BIND) + bindsFor(name, virgl = false))
     }
 
     private suspend fun awaitDesktopReady(name: String, virgl: Boolean = false): String? {

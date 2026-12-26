@@ -194,8 +194,8 @@ object Ds {
      * the start finishes on its own, its output is a file, and the caller only polls
      * Droidspaces' own state for the answer.
      */
-    suspend fun startDetached(name: String, withBind: Boolean): ShellResult {
-        val args = "--name='$name'" + (if (withBind) " --bind='${Zy.GUEST}:/run/zygone'" else "") + " start"
+    suspend fun startDetached(name: String, binds: List<String>): ShellResult {
+        val args = "--name='$name'" + binds.joinToString("") { " --bind='$it'" } + " start"
         val log = startLogPath(name)
         return Shell.su(
             "rm -f '$log'; " +
@@ -231,8 +231,11 @@ object Ds {
         Shell.su("${BIN} --name='$name' run 'test -S /run/zygone/wayland-0 && echo yes || echo no'", 25_000)
             .output.contains("yes")
 
-    suspend fun hasZygoneBind(name: String): Boolean =
-        Shell.su("grep -q '/run/zygone' '${configPath(name)}' 2>/dev/null && echo yes || echo no")
+    suspend fun hasZygoneBind(name: String): Boolean = hasBind(name, "/run/zygone")
+
+    /** Whether the container's settings carry a bind whose container path is this. */
+    suspend fun hasBind(name: String, guestPath: String): Boolean =
+        Shell.su("grep -q '$guestPath' '${configPath(name)}' 2>/dev/null && echo yes || echo no")
             .output.contains("yes")
 
     suspend fun configExists(name: String): Boolean =

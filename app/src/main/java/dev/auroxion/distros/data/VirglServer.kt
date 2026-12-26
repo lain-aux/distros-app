@@ -28,11 +28,19 @@ import java.io.File
  */
 object VirglServer {
 
-    /** Where Droidspaces looks for the socket, on the host. */
-    const val SOCKET_DIR = "/data/data/com.termux/files/usr/tmp"
-    const val SOCKET = "$SOCKET_DIR/.virgl_test"
-    /** The fallback the app binds when the Termux path cannot take a socket. */
-    const val FALLBACK = "/data/local/tmp/distros-virgl/.virgl_test"
+    /**
+     * The socket lives in a directory the app owns, and nothing else.
+     *
+     * It used to live under /data/data/com.termux/files/usr/tmp, where Droidspaces'
+     * own bridge looked for it. That path is another app's private data, this app
+     * depends on nothing outside itself, and the container cannot reach it anyway (it
+     * has no /.old_root). The app binds this directory into the container itself.
+     */
+    const val SHARED_HOST_DIR = "/data/local/tmp/distros-virgl"
+    const val SHARED_GUEST_DIR = "/var/lib/distros-virgl"
+    val SHARED_BIND: String get() = "$SHARED_HOST_DIR:$SHARED_GUEST_DIR"
+    const val SOCKET_DIR = SHARED_HOST_DIR
+    const val SOCKET = "$SHARED_HOST_DIR/.virgl_test"
 
     private const val LIB = "libvirglserver.so"
     private const val LOG = "/data/local/tmp/distros-virgl.log"
@@ -110,33 +118,6 @@ object VirglServer {
      * A real Termux binary already there is left alone: it is not this app's to
      * replace. Returns null when the path is in place, or what went wrong.
      */
-    /**
-     * Whether the real Termux package is installed, and nothing more.
-     *
-     * This used to put a symlink to the app's own copy at the Termux path, which made
-     * the app report the server as "in place" for a phone that has no VirGL server at
-     * all: the bundled binary is not the Termux package, and Droidspaces could not use
-     * the link anyway. A missing package is now reported as missing, with the command
-     * that installs it.
-     */
-    suspend fun termuxState(): String? {
-        val link = "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
-        val r = Shell.su(
-            "if [ -L '$link' ]; then echo __SYMLINK__; " +
-                "elif [ -x '$link' ]; then echo __REAL__; else echo __ABSENT__; fi",
-            20_000,
-        ).output
-        return when {
-            r.contains("__REAL__") -> null
-            r.contains("__SYMLINK__") ->
-                "Only a link to the app's own copy is at $link, not Termux's package. " +
-                    "The app's own server is what a launch uses, so this is not needed."
-            else ->
-                "Termux's VirGL package is not installed. The app carries its own server, so a launch does not need it; " +
-                    "this line is only here so the Termux path is known to be empty."
-        }
-    }
-
     /** One root shell for the whole answer. */
     suspend fun state(context: Context): State {
         val bin = binaryPath(context)
@@ -147,7 +128,7 @@ object VirglServer {
         val script = "if [ -x '$bin' ]; then echo __BIN__yes; else echo __BIN__no; fi; " +
             "if [ -S '$SOCKET' ]; then echo __SOCK__yes; else echo __SOCK__no; fi; " +
             "if [ -L '$SOCKET' ]; then echo __LINK__\$(readlink '$SOCKET'); fi; " +
-            "if [ -S '$FALLBACK' ]; then echo __FB__yes; fi; " +
+            "if [ -S '$SOCKET' ]; then echo __FB__yes; fi; " +
             "u=\$(grep -F ' $SOCKET' /proc/net/unix 2>/dev/null | awk '{print \$7}' | head -n 1); " +
             "if [ -n \"\$u\" ]; then echo __UINODE__\$u; " +
             "for d in /proc/[0-9]*; do if ls -l \$d/fd 2>/dev/null | grep -q \"socket:\\[\$u\\]\"; then " +
@@ -202,8 +183,6 @@ object VirglServer {
             socket = socket,
             socketAt = when {
                 socket && link.isNotBlank() -> link
-                socket -> SOCKET
-                fallback -> FALLBACK
                 else -> SOCKET
             },
             log = when {
@@ -252,12 +231,6 @@ object VirglServer {
     suspend fun ensureRunning(context: Context, waitMs: Int = 8_000): State {
         val now = state(context)
         if (now.phase == Phase.Listening) return now
-        if (now.termux) {
-            // Only a server we did not start is left alone; one of ours that did not
-            // bind goes on to the fallback below instead of stopping here.
-            lastFailure = "Termux's VirGL server is running but its socket is not at $SOCKET"
-            return now.copy(phase = Phase.NoSocket, log = now.log.ifBlank { logTail() })
-        }
         if (now.phase == Phase.Missing) return now
 
         // A server that is running but holds no socket file is worse than none: it
@@ -278,19 +251,17 @@ object VirglServer {
             )
         }
 
-        // Start it the way Droidspaces would, from the path Droidspaces starts it
-        // from, when the link is in place: one program, one path, one process.
-        val link = "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
-        val linked = Shell.su("test -x '$link' && echo yes || echo no", 15_000).output.contains("yes")
-        val bin = if (linked) link else binaryPath(context)
+        // One program, one path, one process: the binary this app ships.
+        val bin = binaryPath(context)
         val libDir = File(binaryPath(context)).parent ?: ""
         val tries = (waitMs / 200).coerceAtLeast(1)
 
-        // First attempt: the socket path is stated on the command line rather than left
-        // to the binary's compiled-in default, and TMPDIR is set to the same directory,
-        // because both decide where the socket lands.
+        // The socket path is stated on the command line rather than left to the
+        // binary's compiled-in default, and TMPDIR is set to the same directory,
+        // because both decide where the socket lands. The directory is the app's own:
+        // it is the one the app binds into the container.
         val first = Shell.su(
-            "mkdir -p '$SOCKET_DIR' && chmod 0777 '$SOCKET_DIR' && rm -f '$SOCKET' && " +
+            "mkdir -p '$SHARED_HOST_DIR' && chmod 0777 '$SHARED_HOST_DIR' && rm -f '$SOCKET' && " +
                 "cd '$libDir' && export TMPDIR='$SOCKET_DIR' HOME='$SOCKET_DIR' LD_LIBRARY_PATH='$libDir' && " +
                 ": > $LOG && " +
                 // setsid where the phone has it: the server has to outlive the shell
@@ -321,39 +292,9 @@ object VirglServer {
                 (if (firstWords.isBlank()) "; it printed nothing" else ": " + firstWords.take(400)),
         )
 
-        // Second attempt: bind where root certainly can, then link the path
-        // Droidspaces stats. A symlink is followed by stat and by bind-mount, so the
-        // bridge lands on the real socket.
-        val fallbackDir = FALLBACK.substringBeforeLast('/')
-        val second = Shell.su(
-            "mkdir -p '$fallbackDir' && chmod 0777 '$fallbackDir' && rm -f '$FALLBACK' && " +
-                "cd '$libDir' && : > $FALLBACK_LOG && " +
-                "LD_LIBRARY_PATH='$libDir' nohup '$bin' --socket-path '$FALLBACK' </dev/null >$FALLBACK_LOG 2>&1 & " +
-                "i=0; while [ ! -S '$FALLBACK' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
-                "if [ -S '$FALLBACK' ]; then mkdir -p '$SOCKET_DIR' && ln -sfn '$FALLBACK' '$SOCKET' && " +
-                "if [ -S '$SOCKET' ]; then echo __LINKED__yes; else echo __LINKED__no; fi; " +
-                "else echo __LINKED__no; fi; " +
-                "echo __LOG__; head -n 20 $FALLBACK_LOG 2>/dev/null",
-            waitMs.toLong() + 20_000,
-        )
-        if (second.output.contains("__LINKED__yes")) {
-            lastFailure = null
-            lastLog = ""
-            Journal.record(
-                "VirGL server listening on $FALLBACK, linked from $SOCKET",
-                0,
-                "the Termux directory would not take a socket; the path Droidspaces reads is a link to it",
-            )
-            return state(context)
-        }
-
-        // Nothing came up. Keep both logs: the second attempt's output is the one
-        // that says why the fallback failed, the first says why the primary did.
-        lastLog = (
-            "first attempt, no flags:\n" + first.output.lines().filterNot { it.startsWith("__") }.joinToString("\n").trim() +
-                "\n\nsecond attempt, --socket-path $FALLBACK:\n" +
-                second.output.lines().filterNot { it.startsWith("__") }.joinToString("\n").trim()
-            ).trim()
+        // One directory, one attempt: the app's own. Nothing came up, so its own
+        // output is the whole answer.
+        lastLog = first.output.lines().filterNot { it.startsWith("__") }.joinToString("\n").trim()
         val failure = lastLog.ifBlank { "the server printed nothing" }
         lastFailure = failure
         Journal.record("VirGL server did not open a socket", 1, failure.take(500))
@@ -378,7 +319,7 @@ object VirglServer {
     suspend fun bridgeInto(name: String): String {
         val script = """
 #!/bin/sh
-host="/.old_root$SOCKET"
+shared="$SHARED_GUEST_DIR/.virgl_test"
 gl=no
 for f in /usr/lib/libEGL.so* /usr/lib/*/libEGL.so* /usr/lib/libgallium*.so*; do
   [ -e "${'$'}f" ] && gl=yes
@@ -386,58 +327,48 @@ done
 dri=${'$'}(ls /usr/lib/dri 2>/dev/null | head -n 4 | tr '\n' ' ')
 echo "GL=${'$'}gl DRI=${'$'}dri"
 if [ -S /tmp/.virgl_test ]; then echo "RESULT=already_in_container"; exit 0; fi
-if [ ! -e /.old_root ]; then
-  echo "RESULT=no_old_root"
-  echo "old_root_missing"
+if [ ! -S "${'$'}shared" ]; then
+  echo "RESULT=no_socket_in_shared_dir"
+  echo "shared=$(ls -ld $SHARED_GUEST_DIR 2>/dev/null | awk '{print ${'$'}1, ${'$'}3}')"
   exit 0
 fi
-if [ ! -S "${'$'}host" ]; then
-  echo "RESULT=host_socket_not_visible_under_old_root"
-  echo "old_root=$(ls -ld /.old_root 2>/dev/null | awk '{print ${'$'}1, ${'$'}3, ${'$'}4}')"
-  echo "data_dir=$(ls -ld /.old_root/data/data 2>/dev/null | awk '{print ${'$'}1, ${'$'}3}')"
+rm -f /tmp/.virgl_test
+if mount --bind "${'$'}shared" /tmp/.virgl_test 2>/tmp/.virgl-mount.err && [ -S /tmp/.virgl_test ]; then
+  echo "RESULT=mounted"
   exit 0
 fi
-[ -e /tmp/.virgl_test ] || : > /tmp/.virgl_test
-if mount --bind "${'$'}host" /tmp/.virgl_test 2>/tmp/.virgl-mount.err; then
-  if [ -S /tmp/.virgl_test ]; then echo "RESULT=mounted"; else echo "RESULT=mounted_but_not_a_socket"; fi
-else
-  echo "RESULT=mount_failed"
-  echo "err=$(cat /tmp/.virgl-mount.err 2>/dev/null)"
-fi
+# A bind can be refused; a symlink is enough for a client opening the path.
+ln -sfn "${'$'}shared" /tmp/.virgl_test
+if [ -S /tmp/.virgl_test ]; then echo "RESULT=linked"; else echo "RESULT=failed"; echo "err=$(cat /tmp/.virgl-mount.err 2>/dev/null)"; fi
 """
         val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
         val path = "/tmp/.distros-virgl-bridge.sh"
         Shell.su("${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > $path; chmod 700 $path'", 40_000)
         val out = Shell.su("${Ds.BIN} --name='$name' run 'sh $path'", 60_000).output.trim()
+        val ok = out.contains("RESULT=mounted") || out.contains("RESULT=linked") || out.contains("RESULT=already_in_container")
         val line = when {
-            out.contains("RESULT=mounted") -> "the socket is mounted at /tmp/.virgl_test inside the container; Droidspaces' own bridge had skipped it"
+            out.contains("RESULT=mounted") -> "the socket is at /tmp/.virgl_test inside the container, bound from $SHARED_HOST_DIR"
+            out.contains("RESULT=linked") -> "the socket is at /tmp/.virgl_test inside the container, linked to $SHARED_HOST_DIR (a bind was refused)"
             out.contains("RESULT=already_in_container") -> "the socket was already at /tmp/.virgl_test inside the container"
-            out.contains("RESULT=no_old_root") -> "the container has no /.old_root, so Droidspaces' own check can never find the host socket"
-            out.contains("RESULT=host_socket_not_visible_under_old_root") ->
-                "the host socket is not visible under /.old_root from inside the container, so it could not be mounted"
-            out.contains("RESULT=mount_failed") -> "the bind of the host socket into the container failed"
-            out.contains("RESULT=mounted_but_not_a_socket") -> "the bind succeeded but /tmp/.virgl_test is not a socket"
+            out.contains("RESULT=no_socket_in_shared_dir") ->
+                "$SHARED_HOST_DIR is bound in but has no socket in it, so the server is not listening there"
+            out.contains("RESULT=failed") -> "the socket could not be placed at /tmp/.virgl_test inside the container"
             out.isBlank() -> "the container did not answer"
             else -> out.take(300)
         }
-        // Whether the container has a GL to speak virpipe at all. Informational: an
-        // image without one draws with pixman, which is a fact about the image, not a
-        // failure of this launch.
         val glLine = out.lines().firstOrNull { it.startsWith("GL=") }.orEmpty()
         if (glLine.isNotBlank()) {
-            val hasGl = glLine.contains("GL=yes")
             Journal.record(
                 "GL in '$name' for VirGL",
                 0,
-                if (hasGl) "the container has a GL stack (" + glLine.removePrefix("GL=yes ").trim() + "), so virpipe has something to talk to"
+                if (glLine.contains("GL=yes")) "the container has a GL stack (" + glLine.removePrefix("GL=yes").trim() + "), so virpipe has something to talk to"
                 else "this image has no GL stack (no libEGL, no gallium), so the desktop draws with pixman whatever the socket does",
             )
         }
         Journal.record(
             "VirGL socket in '$name'",
-            if (out.contains("RESULT=mounted") || out.contains("RESULT=already_in_container")) 0 else 1,
-            line + (if (out.contains("RESULT=mounted") || out.contains("RESULT=already_in_container")) ""
-            else " · " + out.lines().filterNot { it.startsWith("RESULT=") }.joinToString(" ").trim()),
+            if (ok) 0 else 1,
+            line + (if (ok) "" else " · " + out.lines().filterNot { it.startsWith("RESULT=") }.joinToString(" ").trim()),
         )
         return line
     }
@@ -462,7 +393,7 @@ fi
         Shell.su(
             "pkill -f '$MATCH' 2>/dev/null; i=0; while pgrep -f '$MATCH' >/dev/null 2>&1 && [ \$i -lt 25 ]; do sleep 0.2; i=\$((i+1)); done; " +
                 "if [ -L '$SOCKET' ]; then rm -f '$SOCKET'; fi; " +
-                "if [ -S '$FALLBACK' ]; then rm -f '$FALLBACK'; fi",
+                "if [ -S '$SOCKET' ]; then rm -f '$SOCKET'; fi",
             20_000,
         )
         lastFailure = null
