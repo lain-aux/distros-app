@@ -76,24 +76,9 @@ fun LogSheet(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        if (!failure.isNullOrBlank()) {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.errorContainer,
-            ) {
-                Text(
-                    failure,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                )
-            }
-        }
-
-        // The copy sits at the top: the sheet scrolls, and a button below the last
-        // log block is a button nobody finds.
+        // The copy comes first, above the failure block in particular: a failure text
+        // fills a phone screen, and a button placed under it is a button nobody
+        // reaches. The payload still carries the whole failure text.
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             CopyLogButton(onCopied = onCopied) {
                 buildString {
@@ -105,6 +90,24 @@ fun LogSheet(
                     append("\n\nThe container's log (${Ds.logPath(name)}):\n").append(containerLog.ifBlank { "(no log yet)" })
                     append("\n\nThe desktop's own log (/tmp/zygone-desktop.log):\n").append(desktopLog.ifBlank { "(no log yet)" })
                 }
+            }
+        }
+
+        if (!failure.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+            ) {
+                Text(
+                    // Capped here so the sheet can still be scrolled to the logs; the
+                    // copy above carries the whole text.
+                    dev.auroxion.distros.data.FailurePanel.short(failure),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                )
             }
         }
 
