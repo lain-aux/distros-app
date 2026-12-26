@@ -382,6 +382,11 @@ if [ -S /tmp/.virgl_test ]; then echo "RESULT=linked"; else echo "RESULT=failed"
      * probe binary open a display and make a context. When no probe binary is
      * installed, that is said rather than guessed at.
      */
+    /** The last probe's answer: null when it has not run, false when no context. */
+    @Volatile
+    var lastProbeOk: Boolean? = null
+        private set
+
     suspend fun glProbe(name: String): String {
         val script = """
 #!/bin/sh
@@ -391,15 +396,89 @@ for f in /usr/lib/dri/virtio_gpu_dri.so /usr/lib/dri/virgl_dri.so /usr/lib/dri/v
 done
 echo "DRI_MODULE=${'$'}mod"
 export GALLIUM_DRIVER=virpipe MESA_LOADER_DRIVER_OVERRIDE=virpipe EGL_LOG_LEVEL=debug LIBGL_DEBUG=verbose
-if command -v eglinfo >/dev/null 2>&1; then
+export EGL_PLATFORM=surfaceless
+if command -v python3 >/dev/null 2>&1; then
+  echo "PROBE=python3"
+  cat > /tmp/.distros-egl.py <<'PYEOF'
+import ctypes, os, sys
+def say(m):
+    print(m)
+try:
+    egl = ctypes.CDLL("libEGL.so.1")
+except OSError as e:
+    say("dlopen libEGL failed: %s" % e); sys.exit(0)
+EGLint = ctypes.c_int
+egl.eglGetDisplay.restype = ctypes.c_void_p
+egl.eglGetDisplay.argtypes = [ctypes.c_void_p]
+egl.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(EGLint), ctypes.POINTER(EGLint)]
+egl.eglQueryString.restype = ctypes.c_char_p
+egl.eglQueryString.argtypes = [ctypes.c_void_p, EGLint]
+egl.eglChooseConfig.argtypes = [ctypes.c_void_p, ctypes.POINTER(EGLint), ctypes.POINTER(ctypes.c_void_p), EGLint, ctypes.POINTER(EGLint)]
+egl.eglCreateContext.restype = ctypes.c_void_p
+egl.eglCreateContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(EGLint)]
+egl.eglMakeCurrent.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+egl.eglGetError.restype = EGLint
+dpy = egl.eglGetDisplay(ctypes.c_void_p(0))
+say("eglGetDisplay=%s" % ("ok" if dpy else "NULL"))
+if not dpy:
+    say("eglGetError=0x%x" % egl.eglGetError()); sys.exit(0)
+maj = EGLint(); mnr = EGLint()
+if not egl.eglInitialize(ctypes.c_void_p(dpy), ctypes.byref(maj), ctypes.byref(mnr)):
+    say("eglInitialize failed, eglGetError=0x%x" % egl.eglGetError()); sys.exit(0)
+say("eglInitialize ok %d.%d" % (maj.value, mnr.value))
+for name, q in (("vendor", 0x3053), ("version", 0x3054), ("apis", 0x3055)):
+    v = egl.eglQueryString(ctypes.c_void_p(dpy), q)
+    say("egl%s=%s" % (name, v.decode() if v else "(null)"))
+cfgattr = (EGLint * 5)(0x3040, 0x0004, 0x3033, 0x0001, 0x3038)
+cfg = ctypes.c_void_p(); n = EGLint()
+if not egl.eglChooseConfig(ctypes.c_void_p(dpy), cfgattr, ctypes.byref(cfg), 1, ctypes.byref(n)):
+    say("eglChooseConfig failed, eglGetError=0x%x" % egl.eglGetError()); sys.exit(0)
+say("eglChooseConfig ok n=%d" % n.value)
+ctxattr = (EGLint * 3)(0x3098, 2, 0x3038)
+ctx = egl.eglCreateContext(ctypes.c_void_p(dpy), cfg, ctypes.c_void_p(0), ctxattr)
+say("eglCreateContext=%s" % ("ok" if ctx else "NULL"))
+if not ctx:
+    say("eglGetError=0x%x" % egl.eglGetError()); sys.exit(0)
+if egl.eglMakeCurrent(ctypes.c_void_p(dpy), ctypes.c_void_p(0), ctypes.c_void_p(0), ctypes.c_void_p(ctx)):
+    say("eglMakeCurrent ok (surfaceless)")
+else:
+    say("eglMakeCurrent failed, eglGetError=0x%x" % egl.eglGetError())
+PYEOF
+  python3 /tmp/.distros-egl.py 2>&1 | head -n 40
+elif command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
+  echo "PROBE=cc"
+  cat > /tmp/.distros-egl.c <<'CEOF'
+#include <stdio.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+int main(void) {
+    EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (d == EGL_NO_DISPLAY) { printf("eglGetDisplay=NULL err=0x%x\n", eglGetError()); return 0; }
+    EGLint maj, min;
+    if (!eglInitialize(d, &maj, &min)) { printf("eglInitialize failed err=0x%x\n", eglGetError()); return 0; }
+    printf("eglInitialize ok %d.%d\nvendor=%s\nversion=%s\n", maj, min, eglQueryString(d, EGL_VENDOR), eglQueryString(d, EGL_VERSION));
+    EGLint cfgattr[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE };
+    EGLConfig cfg; EGLint n;
+    if (!eglChooseConfig(d, cfgattr, &cfg, 1, &n)) { printf("eglChooseConfig failed err=0x%x\n", eglGetError()); return 0; }
+    printf("eglChooseConfig ok n=%d\n", n);
+    EGLint ctxattr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    EGLContext c = eglCreateContext(d, cfg, EGL_NO_CONTEXT, ctxattr);
+    printf("eglCreateContext=%s\n", c == EGL_NO_CONTEXT ? "NULL" : "ok");
+    if (c == EGL_NO_CONTEXT) { printf("err=0x%x\n", eglGetError()); return 0; }
+    if (eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) printf("eglMakeCurrent ok (surfaceless)\n");
+    else printf("eglMakeCurrent failed err=0x%x\n", eglGetError());
+    return 0;
+}
+CEOF
+  (cc -o /tmp/.distros-egl /tmp/.distros-egl.c -lEGL 2>/tmp/.distros-egl-build.err || \
+   gcc -o /tmp/.distros-egl /tmp/.distros-egl.c -lEGL 2>>/tmp/.distros-egl-build.err) && /tmp/.distros-egl 2>&1 | head -n 40 || \
+   { echo "build failed:"; head -n 5 /tmp/.distros-egl-build.err; }
+elif command -v eglinfo >/dev/null 2>&1; then
   echo "PROBE=eglinfo"
   eglinfo -B 2>&1 | head -n 30
 elif command -v es2_info >/dev/null 2>&1; then
   echo "PROBE=es2_info"
   es2_info 2>&1 | head -n 30
-elif command -v glxinfo >/dev/null 2>&1; then
-  echo "PROBE=glxinfo"
-  glxinfo -B 2>&1 | head -n 30
 else
   echo "PROBE=none"
 fi
@@ -407,22 +486,25 @@ fi
         val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
         val path = "/tmp/.distros-gl-probe.sh"
         Shell.su("${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > $path; chmod 700 $path'", 40_000)
-        val out = Shell.su("${Ds.BIN} --name='$name' run 'sh $path'", 90_000).output.trim()
+        val out = Shell.su("${Ds.BIN} --name='$name' run 'sh $path'", 120_000).output.trim()
         val module = out.lines().firstOrNull { it.startsWith("DRI_MODULE=") }?.removePrefix("DRI_MODULE=") ?: "no"
         val probe = out.lines().firstOrNull { it.startsWith("PROBE=") }?.removePrefix("PROBE=") ?: "none"
         val body = out.lines().filterNot { it.startsWith("DRI_MODULE=") || it.startsWith("PROBE=") }
             .joinToString("\n").trim()
+        val contextOk = out.contains("eglMakeCurrent ok") || out.contains("eglCreateContext=ok")
         val line = when {
-            probe == "none" && module == "no" ->
-                "the container has no DRI module for virgl and no EGL probe binary, so nothing here can make a GL context; the desktop will use pixman"
+            contextOk -> "a GLES2 context was created in the container with virpipe (probe $probe, DRI module $module)"
             probe == "none" ->
-                "the container has the DRI module ($module) but no EGL probe binary (eglinfo/es2_info), so the context was not tested here"
-            else -> "probe $probe, DRI module $module" + (if (body.isBlank()) ", and it printed nothing" else "")
+                "the container has no way to test EGL (no python3, no compiler, no eglinfo/es2_info); DRI module $module"
+            module == "no" ->
+                "the container has no DRI module for virgl, so virpipe cannot work there; probe $probe"
+            else -> "the container has the DRI module ($module) but no GLES2 context could be made (probe $probe)"
         }
+        lastProbeOk = contextOk
         Journal.record(
             "GL context in '$name'",
-            if (probe != "none" && module != "no") 0 else 1,
-            line + (if (body.isBlank()) "" else "\n" + body.take(900)),
+            if (contextOk) 0 else 1,
+            line + (if (body.isBlank()) "" else "\n" + body.take(1200)),
         )
         return line
     }

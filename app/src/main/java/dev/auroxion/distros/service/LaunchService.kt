@@ -648,7 +648,7 @@ class LaunchService : Service() {
                 val units = runCatching { DesktopLauncher.units(name) }.getOrDefault(emptyList())
                 val pick = resolveDesktop(name, prefs, intent.getStringExtra(EXTRA_DESKTOP), units)
                 if (pick.ask) return@launch
-                val plan = pick.plan
+                var plan = pick.plan
                 // A command set on the distro's screen is used exactly as written, so
                 // when it is not in the container that is the whole answer: say which
                 // field it came from and what it is missing, instead of starting a path
@@ -667,6 +667,22 @@ class LaunchService : Service() {
                                 "Clear it to let the app look for a desktop instead.",
                         )
                     }
+                }
+
+                // VirGL, and the probe could not make a GLES2 context: force wlroots'
+                // own GLES2 renderer for this one launch so it fails with the real EGL
+                // error instead of quietly choosing pixman. Never on the normal path:
+                // forcing it would break an image that legitimately draws in software.
+                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL &&
+                    dev.auroxion.distros.data.VirglServer.lastProbeOk == false &&
+                    plan.command != null
+                ) {
+                    plan = plan.copy(env = plan.env + ("WLR_RENDERER" to "gles2"))
+                    Journal.record(
+                        "WLR_RENDERER=gles2 for '$name'",
+                        0,
+                        "no GLES2 context could be made in the container, so wlroots is told to use gles2 and fail loudly rather than fall back to pixman",
+                    )
                 }
 
                 var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")
