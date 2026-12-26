@@ -902,8 +902,19 @@ class LaunchService : Service() {
                         endedTakeover = "zygone start was ended so Android's UI comes back; a container it booted with -t goes down with it."
                     }
                     val stillRunning = runCatching { Ds.isRunning(name) }.getOrDefault(false)
+                    // The container is the headline. Everything the desktop probes say
+                    // after it ("Container 'phosh' is not running or invalid", repeated
+                    // for every check) is downstream of this one fact, and it buried it.
+                    val containerLog = runCatching { Ds.logTail(name, 20) }.getOrDefault("")
                     val reason = buildString {
-                        append("No desktop connected to zygone within ${DESKTOP_TIMEOUT_MS / 1000} seconds.")
+                        append(
+                            if (stillRunning) "The container is running but no desktop appeared in ${DESKTOP_TIMEOUT_MS / 1000} seconds."
+                            else "The container is not running: Droidspaces reports no container called '$name', so nothing could start a desktop in it."
+                        )
+                        if (containerLog.isNotBlank()) {
+                            append("\n\nDroidspaces' own log for this container, last lines:\n").append(containerLog.trim())
+                        }
+                        append("\n\nThen, for completeness: no desktop connected to zygone within ${DESKTOP_TIMEOUT_MS / 1000} seconds.")
                         if (ended.isNotEmpty()) append(" ").append(ended)
                         append(
                             if (stillRunning) " The container is still running; Stop the container ends it."
@@ -1196,7 +1207,27 @@ class LaunchService : Service() {
             .build()
     }
 
+    /**
+     * A launch whose service is destroyed before it finishes is a launch that did not
+     * land, and it must not be left looking like progress. Android can stop this
+     * service (memory, a swipe, a crash in another process) while the registry still
+     * holds the last stage, which is exactly how a screen ends up saying "Starting..."
+     * for a container Droidspaces never brought up.
+     */
     override fun onDestroy() {
+        val running = Registry.launches.value.filterValues { !it.finished && it.failure == null }
+        running.forEach { (name, state) ->
+            Journal.record(
+                "launch for '$name' was stopped before it finished",
+                1,
+                "the launch service was destroyed at stage ${state.stage.label}: ${state.detail}",
+            )
+            Registry.fail(
+                name,
+                "The launch was stopped before it finished (the service was destroyed at " +
+                    "${state.stage.label}). Droidspaces reports no container running for it.",
+            )
+        }
         scope.cancel()
         super.onDestroy()
     }

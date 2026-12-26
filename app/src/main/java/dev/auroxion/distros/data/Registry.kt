@@ -47,6 +47,8 @@ data class LaunchState(
     /** The stages whose own work actually ran and succeeded. A stage that is not
      * in here is never ticked, whatever stage the launch has moved on to. */
     val completed: Set<LaunchStage> = emptySet(),
+    /** When this launch was recorded. A launch with no end is bounded by it. */
+    val startedAt: Long = System.currentTimeMillis(),
 )
 
 /**
@@ -55,6 +57,26 @@ data class LaunchState(
  * finds the same stages.
  */
 object Registry {
+
+    /**
+     * Whether a launch may still be shown as "starting".
+     *
+     * Droidspaces' own state is the answer: while the container is running, it is
+     * running, and this flag only explains a start that has not landed yet. Once the
+     * start window has passed with the container still not up, the launch is over,
+     * whatever the record says: a service that was killed leaves the last stage
+     * behind, and that must not read as progress for ever.
+     */
+    fun isStarting(launch: LaunchState?, running: Boolean, now: Long = System.currentTimeMillis()): Boolean =
+        launch != null && !launch.finished && launch.failure == null && !running &&
+            now - launch.startedAt < START_WINDOW_MS
+
+    /** A launch that claims to be under way but produced no container. */
+    fun startLost(launch: LaunchState?, running: Boolean, now: Long = System.currentTimeMillis()): Boolean =
+        launch != null && !launch.finished && launch.failure == null && !running &&
+            now - launch.startedAt >= START_WINDOW_MS
+
+    const val START_WINDOW_MS = 90_000L
 
     /**
      * The last launch that failed, kept on disk so it is still on the screen after
@@ -162,6 +184,22 @@ object Registry {
         val kept = launches.value[state.name]?.completed.orEmpty()
         launches.value = launches.value + (state.name to state.copy(completed = state.completed + kept))
         if (state.finished) saveLastFailure(state)
+    }
+
+    /**
+     * Ends a launch as failed, from outside the launch itself.
+     *
+     * The launch service uses this when Android destroys it mid-launch: nothing else
+     * would ever write the failure, and the screen would keep the last stage for ever.
+     */
+    fun fail(name: String, reason: String) {
+        val state = launches.value[name]
+        val failed = (state ?: LaunchState(name, LaunchStage.Preflight, "")).copy(
+            failure = reason,
+            finished = true,
+        )
+        launches.value = launches.value + (name to failed)
+        saveLastFailure(failed)
     }
 
     /** Marks a stage done: called only after the commands it runs have exited 0. */

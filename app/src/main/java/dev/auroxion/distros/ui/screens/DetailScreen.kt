@@ -411,8 +411,12 @@ fun DetailScreen(env: NavEnv, name: String) {
                             },
                             container = MaterialTheme.colorScheme.errorContainer,
                         )
-                        // No Retry and no Logs here: the row below already has
-                        // both, and a second route to the same place is noise.
+                        // Logs, on the failed card itself: this is the state where the
+                        // text matters most, and without a route from here there is no
+                        // way to copy it.
+                        TextButton(onClick = { showLog = true }, shape = RoundedCornerShape(50)) {
+                            Text("Logs")
+                        }
                     }
 
                     // With "Show launch details" on, the stages appear here, below

@@ -444,12 +444,36 @@ fun DistroCard(
                 // The row starts the launch and stays where it is: the state is in
                 // this row, not on a screen it would open.
                 val launch = launches[container.name]
-                val starting = launch != null && !launch.finished && launch.failure == null
+                // From Droidspaces' state, bounded by the start window: a container that
+                // is not running is not "starting", and a launch record left behind by a
+                // killed service must not keep saying it is.
+                val starting = dev.auroxion.distros.data.Registry.isStarting(launch, container.running)
+                val lost = dev.auroxion.distros.data.Registry.startLost(launch, container.running)
                 if (starting) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         AppLoading(color = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(10.dp))
-                        Text("Starting...", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            "Starting...",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else if (lost) {
+                    // Droidspaces says it is not running, and the start window has
+                    // passed: that is a start that did not land, said plainly, with
+                    // whatever the launch recorded last.
+                    Column {
+                        Text(
+                            "Start did not land",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Text(
+                            launch?.failure ?: launch?.detail?.take(120) ?: "Droidspaces reports no container running",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 } else if (pending || !container.hasContainer) {
                     // The only action that changes this state is creating the
