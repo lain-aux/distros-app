@@ -567,6 +567,54 @@ if su "${'$'}u" -c 'sudo -n true' >/dev/null 2>&1; then echo RUNS=yes; else echo
     }
 
     /**
+     * /dev/udmabuf for the desktop user, the same way the GPU node is handled.
+     *
+     * wlroots' allocator order (render/allocator/allocator.c) makes udmabuf the
+     * allocator for the "no DRM fd" case, which is this phone: gbm and drm-dumb need a
+     * DRM node, and the shm allocator needs the renderer to advertise DATA_PTR, which
+     * the GLES2 renderer does not. So a wlroots desktop here opens /dev/udmabuf, and
+     * the node is root-only by default. It is given to the same group the GPU node
+     * uses, not to the world: chmod 0666 would hand every process on the phone access
+     * to a device that exports memory as dmabufs.
+     */
+    suspend fun ensureUdmabufAccess(name: String, user: String, gname: String): String? {
+        if (user == "root") return null
+        val script = """
+n=/dev/udmabuf
+[ -e "${'$'}n" ] || { echo __NONODE__; exit 0; }
+group="$gname"
+[ -n "${'$'}group" ] || group=droidspaces-gpu
+chown "root:${'$'}group" "${'$'}n" 2>/dev/null || echo __CHOWNFAIL__
+chmod 0660 "${'$'}n" 2>/dev/null || echo __CHMODFAIL__
+addgroup "$user" "${'$'}group" 2>/dev/null || usermod -aG "${'$'}group" "$user" 2>/dev/null || true
+opened=${'$'}(su "$user" -c 'exec 3<>/dev/udmabuf && echo yes' 2>/dev/null)
+perms=${'$'}(ls -l "${'$'}n" 2>/dev/null | awk '{print ${'$'}1, ${'$'}3, ${'$'}4}')
+echo "OPEN=${'$'}opened PERMS=${'$'}perms"
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d | sh'",
+            40_000,
+        ).output
+        if (out.contains("__NONODE__")) {
+            Journal.record(
+                "udmabuf for '$name' as $user",
+                0,
+                "this container has no /dev/udmabuf, so wlroots' allocator will fail there; nothing was changed",
+            )
+            return null
+        }
+        val opened = out.contains("OPEN=yes")
+        val perms = Regex("PERMS=([^\\n]*)").find(out)?.groupValues?.get(1)?.trim().orEmpty()
+        val line = when {
+            opened -> "/dev/udmabuf is openable by $user (group $gname, $perms)."
+            else -> "$user still cannot open /dev/udmabuf ($perms); wlroots' allocator will fail at that step."
+        }
+        Journal.record("udmabuf for '$name' as $user", if (opened) 0 else 1, line)
+        return line
+    }
+
+    /**
      * Whether the desktop user can open the GPU node, and making it so when it cannot.
      *
      * Droidspaces hands the container /dev/mali0 as crw-rw---- root:droidspaces-gpu
@@ -610,6 +658,9 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
             else -> "$user still cannot open /dev/mali0 (gid $gid, group $gname); it is not in that group, or the node is not openable."
         }
         Journal.record("GPU access for '$name' as $user", if (opened) 0 else 1, line)
+        // The same group, for the node wlroots' allocator needs when there is no DRM
+        // node. Its own journal line, and it never changes the GPU answer above.
+        runCatching { ensureUdmabufAccess(name, user, gname) }
         return line
     }
 
