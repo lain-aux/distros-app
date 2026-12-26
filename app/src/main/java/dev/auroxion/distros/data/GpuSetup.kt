@@ -132,11 +132,14 @@ printf 'DISTRO=%s\nVER=%s\nLIBC=%s\nVK=%s\nPAYLOAD=%s\nICD=%s\n' "${'$'}id" "${'
                 action = "The container already has the PanVK driver; nothing to install, and a launch points Vulkan at it.",
                 env = env,
             )
+            // Built against Alpine 3.24's musl; 3.25 keeps the same musl ABI, so it is
+            // offered there too, and the line says which release the build names.
             device.family == "Mali" && container.distro == "alpine" &&
-                container.version.startsWith("3.24") && container.libc == "musl" -> GpuPlan(
+                container.version.startsWith("3.2") && container.libc == "musl" -> GpuPlan(
                 install = true,
                 detected = detected,
-                action = "Mali on Alpine 3.24 (musl): install the PanVK build for this GPU, checked against its sha256 before unpacking.",
+                action = "Mali on Alpine ${container.version} (musl): install the PanVK build for this GPU " +
+                    "(the package names Alpine 3.24; 3.25 uses the same musl ABI), checked against its sha256 before unpacking.",
                 url = PANVK_URL,
                 sha256 = PANVK_SHA,
                 env = env,
@@ -174,6 +177,7 @@ else
   echo __NODOWNLOADER__
   exit 3
 fi
+if [ ! -s /tmp/panvk.tar.gz ]; then echo __NOFILE__; exit 5; fi
 got=${'$'}(sha256sum /tmp/panvk.tar.gz 2>/dev/null | cut -d' ' -f1)
 if [ "${'$'}got" != "$sha" ]; then
   echo "__SHA__ ${'$'}got"
@@ -191,6 +195,8 @@ if [ -f /usr/lib/libvulkan_panfrost.so ] && [ -f $ICD ]; then echo __OK__; else 
         ).output
         val error = when {
             out.contains("__OK__") -> null
+            out.contains("__NOFILE__") ->
+                "The container could not download the driver: no file arrived, so it has no route to the internet. Give the container network access (its NAT) and try again; nothing was changed."
             out.contains("__NODOWNLOADER__") ->
                 "The container has neither wget nor curl, so it cannot fetch the driver. Install one in the distro, or give the container network access first."
             out.contains("__SHA__") ->

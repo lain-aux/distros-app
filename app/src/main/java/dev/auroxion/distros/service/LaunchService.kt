@@ -355,6 +355,22 @@ class LaunchService : Service() {
                     // reads the key at start. It is written even when a container is
                     // already up, because this launch starts or restarts it; the
                     // socket check after the desktop says whether it really took.
+                    // The server itself, started here rather than left to Droidspaces: its
+                    // own start step looks for the binary at the Termux path and gives up
+                    // when it cannot see it, which is what left this launch on the CPU.
+                    val server = runCatching {
+                        dev.auroxion.distros.data.VirglServer.ensureRunning(applicationContext)
+                    }.getOrNull()
+                    if (server?.phase != dev.auroxion.distros.data.VirglServer.Phase.Listening) {
+                        Journal.record(
+                            "VirGL server for '$name' is not listening",
+                            1,
+                            (server?.line ?: "the start was not attempted") + " · " +
+                                server?.log?.take(300).orEmpty(),
+                        )
+                    } else {
+                        Journal.record("VirGL server listening before the container start", 0, server.line)
+                    }
                     val error = dev.auroxion.distros.data.Graphics.setVirgl(name, true, requireStopped = false)
                     virglNote = if (error == null)
                         "Droidspaces' VirGL was off for this container; the app turned it on and the config reads back enable_virgl=true."

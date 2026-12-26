@@ -135,13 +135,18 @@ object VirglServer {
     /** One root shell for the whole answer. */
     suspend fun state(context: Context): State {
         val bin = binaryPath(context)
+        // The socket is the truth, and the process is whoever holds it. A name match
+        // is not evidence: pgrep -f 'virgl_test_server_android' matches any shell whose
+        // command line carries that string, including the probe's own, which is how a
+        // stopped server was reported as running.
         val script = "if [ -x '$bin' ]; then echo __BIN__yes; else echo __BIN__no; fi; " +
-            "p=\$(pgrep -f '$MATCH' 2>/dev/null | head -n 1); if [ -n \"\$p\" ]; then echo __OURS__\$p; fi; " +
-            "t=\$(pgrep -f '$TERMUX_MATCH' 2>/dev/null | head -n 1); if [ -n \"\$t\" ]; then echo __TERMUX__\$t; fi; " +
-            "e=\$(readlink /proc/\$t/exe 2>/dev/null); if [ -n \"\$e\" ]; then echo __TEXE__\$e; fi; " +
             "if [ -S '$SOCKET' ]; then echo __SOCK__yes; else echo __SOCK__no; fi; " +
             "if [ -L '$SOCKET' ]; then echo __LINK__\$(readlink '$SOCKET'); fi; " +
-            "if [ -S '$FALLBACK' ]; then echo __FB__yes; fi"
+            "if [ -S '$FALLBACK' ]; then echo __FB__yes; fi; " +
+            "u=\$(grep -F ' $SOCKET' /proc/net/unix 2>/dev/null | awk '{print \$7}' | head -n 1); " +
+            "if [ -n \"\$u\" ]; then echo __UINODE__\$u; " +
+            "for d in /proc/[0-9]*; do if ls -l \$d/fd 2>/dev/null | grep -q \"socket:\\[\$u\\]\"; then " +
+            "echo __UPID__\${d#/proc/}; echo __UEXE__\$(readlink \$d/exe 2>/dev/null); break; fi; done; fi"
         val r = Shell.su(script, 20_000)
         var present = false
         var ours = ""
@@ -150,15 +155,17 @@ object VirglServer {
         var link = ""
         var termuxExe = ""
         var fallback = false
+        var listener = ""
+        var listenerExe = ""
         r.output.lines().forEach { raw ->
             val line = raw.trim()
             when {
                 line.startsWith("__BIN__") -> present = line.removePrefix("__BIN__").startsWith("yes")
-                line.startsWith("__OURS__") -> ours = line.removePrefix("__OURS__")
-                line.startsWith("__TERMUX__") -> termux = line.removePrefix("__TERMUX__")
                 line.startsWith("__SOCK__") -> socket = line.removePrefix("__SOCK__").startsWith("yes")
                 line.startsWith("__LINK__") -> link = line.removePrefix("__LINK__")
-                line.startsWith("__TEXE__") -> termuxExe = line.removePrefix("__TEXE__")
+                line.startsWith("__UINODE__") -> listener = line.removePrefix("__UINODE__")
+                line.startsWith("__UPID__") -> termux = line.removePrefix("__UPID__")
+                line.startsWith("__UEXE__") -> listenerExe = line.removePrefix("__UEXE__")
                 line.startsWith("__FB__") -> fallback = true
             }
         }
@@ -166,14 +173,17 @@ object VirglServer {
         // library), so the process name matches both patterns. The executable it
         // really is decides which it is.
         val ourLib = binaryPath(context)
-        val termuxIsOurs = termux.isNotBlank() && (
-            termuxExe == ourLib ||
-                termuxExe == "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
+        // The listener's own executable says whose it is; with no listener there is
+        // nothing running, whatever a process name might suggest.
+        val termuxIsOurs = listener.isNotBlank() && (
+            listenerExe == ourLib ||
+                listenerExe == "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
             )
-        val running = ours.isNotBlank() || termux.isNotBlank()
+        ours = if (listener.isNotBlank() && termuxIsOurs) termux else ""
+        val running = listener.isNotBlank()
         val phase = when {
             !present -> Phase.Missing
-            socket -> Phase.Listening
+            socket && running -> Phase.Listening
             running -> Phase.NoSocket
             lastFailure != null -> Phase.Failed
             else -> Phase.NotRunning
@@ -243,11 +253,13 @@ object VirglServer {
         val libDir = File(binaryPath(context)).parent ?: ""
         val tries = (waitMs / 200).coerceAtLeast(1)
 
-        // First attempt: no flag at all, so the server uses its own compiled-in
-        // default, which is the path Droidspaces reads. Nothing to get wrong.
+        // First attempt: the socket path is stated on the command line rather than left
+        // to the binary's compiled-in default, and TMPDIR is set to the same directory,
+        // because both decide where the socket lands.
         val first = Shell.su(
-            "mkdir -p '$SOCKET_DIR' && chmod 0777 '$SOCKET_DIR' && " +
-                "cd '$libDir' && LD_LIBRARY_PATH='$libDir' nohup '$bin' >$LOG 2>&1 & " +
+            "mkdir -p '$SOCKET_DIR' && chmod 0777 '$SOCKET_DIR' && rm -f '$SOCKET' && " +
+                "cd '$libDir' && export TMPDIR='$SOCKET_DIR' HOME='$SOCKET_DIR' LD_LIBRARY_PATH='$libDir' && " +
+                "nohup '$bin' --socket-path '$SOCKET' >$LOG 2>&1 & " +
                 "i=0; while [ ! -S '$SOCKET' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
                 "if [ -S '$SOCKET' ]; then echo __SOCK__yes; else echo __SOCK__no; fi; " +
                 "tail -n 12 $LOG 2>/dev/null",

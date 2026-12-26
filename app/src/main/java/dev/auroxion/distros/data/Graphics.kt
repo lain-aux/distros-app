@@ -196,7 +196,10 @@ object Graphics {
         Offer(
             Mode.VirGL,
             available = virglAvailable(host, t) == null,
-            reason = virglAvailable(host, t) ?: "The phone's GPU draws through the VirGL server Droidspaces starts in Termux",
+            reason = virglAvailable(host, t) ?: if (host.virgl.socket)
+                "The phone's GPU draws through the VirGL server, whose socket is listening at $VIRGL_HOST_SOCKET"
+            else
+                "VirGL is selected, but nothing is listening at $VIRGL_HOST_SOCKET yet: the app starts the server before the container, and the launch note says whether the socket appeared. Until it does, the desktop draws on the CPU.",
         ),
         Offer(
             Mode.Turnip,
@@ -300,9 +303,9 @@ object Graphics {
         !host.asked -> "Termux was not checked: this phone's graphics could not be read"
         !host.virgl.binary -> host.virgl.installHint ?: "Termux has no VirGL server"
         host.virgl.running && host.virgl.socket ->
-            "Termux: virgl_test_server_android is installed and running, its socket is at $VIRGL_HOST_SOCKET"
+            "A VirGL server is listening at $VIRGL_HOST_SOCKET"
         host.virgl.running ->
-            "Termux: virgl_test_server_android is installed and running, but its socket is not at $VIRGL_HOST_SOCKET yet"
+            "A VirGL server process exists, but nothing is listening at $VIRGL_HOST_SOCKET, so it is not serving"
         else ->
             "Termux: virgl_test_server_android is installed. Droidspaces starts it when a container with VirGL starts"
     }
