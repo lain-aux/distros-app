@@ -103,6 +103,7 @@ fun DetailScreen(env: NavEnv, name: String) {
     val graphicsUiByName by vm.graphics.collectAsState()
     val accountsByName by vm.accounts.collectAsState()
     val netByName by vm.net.collectAsState()
+    val gpuByName by vm.gpu.collectAsState()
     val virglServer by vm.virgl.collectAsState()
     // This container's slice only: a tick that changes a different container must
     // not recompose this screen.
@@ -121,6 +122,7 @@ fun DetailScreen(env: NavEnv, name: String) {
         if (optionsOpen) {
             vm.loadAccounts(name)
             vm.loadNet(name)
+            vm.loadGpu(name)
         }
     }
     var desktopCommandDraft by remember(name) { mutableStateOf(vm.desktopCommand(name).orEmpty()) }
@@ -764,6 +766,50 @@ fun DetailScreen(env: NavEnv, name: String) {
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+
+                // The driver inside the container, chosen from what this phone actually
+                // is and what the container already has. Nothing is installed when the
+                // container already has a driver, or when no package is known for the
+                // combination.
+                SectionTitle("Driver in the container")
+                val gpuHere = gpuByName[name]
+                if (gpuHere?.plan == null) {
+                    Text(
+                        if (gpuHere?.busy == true) "Reading this phone and the container…"
+                        else "This phone's GPU and the container's own files are read here to choose a driver.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        gpuHere.plan.detected,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(gpuHere.plan.action, style = MaterialTheme.typography.bodySmall)
+                    if (gpuHere.plan.install) {
+                        Spacer(Modifier.height(6.dp))
+                        FilledTonalButton(
+                            onClick = { vm.installGpu(name) },
+                            enabled = !gpuHere.busy && container?.running == true,
+                            shape = RoundedCornerShape(50),
+                        ) { Text(if (gpuHere.busy) "Installing…" else "Install the driver") }
+                        if (container?.running != true) {
+                            Text(
+                                "Start the container first: the driver is installed inside it.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    gpuHere.result?.let {
+                        Spacer(Modifier.height(6.dp))
+                        Text(it, style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = { vm.loadGpu(name) }, shape = RoundedCornerShape(50)) {
+                        Text("Read again")
+                    }
+                }
                 }
             }
 

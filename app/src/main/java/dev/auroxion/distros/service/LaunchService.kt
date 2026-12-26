@@ -324,6 +324,21 @@ class LaunchService : Service() {
                     runCatching { Ds.config(name) }.getOrDefault(emptyMap())
                 )
                 var graphics = dev.auroxion.distros.data.Graphics.resolve(graphicsAsked, gHost, gToggles)
+                // A container that has the PanVK payload gets Vulkan pointed at it. One
+                // `run` to ask; nothing is installed here, that is the Options sheet's job.
+                runCatching { dev.auroxion.distros.data.GpuSetup.container(name) }.getOrNull()
+                    ?.takeIf { it.payload }
+                    ?.let { installed ->
+                        graphics = graphics.copy(
+                            env = graphics.env + ("VK_ICD_FILENAMES" to
+                                "/usr/share/vulkan/icd.d/panfrost_icd.aarch64.json"),
+                        )
+                        Journal.record(
+                            "Vulkan pointed at the container's PanVK driver for '$name'",
+                            0,
+                            "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/panfrost_icd.aarch64.json",
+                        )
+                    }
                 // Attach mode uses the container exactly as it is: its config is not
                 // ours to change in that mode, so the VirGL key is left alone.
                 val attachOnly = (

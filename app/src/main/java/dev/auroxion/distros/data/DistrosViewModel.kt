@@ -401,6 +401,48 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
         Journal.record("launch mode for '$name' set to $mode", 0, "")
     }
 
+    /** What the phone is and what the container has, for the driver choice. */
+    data class GpuUi(
+        val device: DeviceGpu? = null,
+        val container: ContainerGpu? = null,
+        val plan: GpuPlan? = null,
+        val busy: Boolean = false,
+        val result: String? = null,
+    )
+
+    private val _gpu = MutableStateFlow<Map<String, GpuUi>>(emptyMap())
+    val gpu: StateFlow<Map<String, GpuUi>> = _gpu
+
+    fun loadGpu(name: String) {
+        viewModelScope.launch {
+            val current = _gpu.value[name] ?: GpuUi()
+            _gpu.value = _gpu.value + (name to current.copy(busy = true))
+            val device = runCatching { GpuSetup.device() }.getOrNull()
+            val container = runCatching { GpuSetup.container(name) }.getOrNull()
+            val plan = if (device != null && container != null) GpuSetup.plan(device, container) else null
+            _gpu.value = _gpu.value + (name to GpuUi(device, container, plan, busy = false, result = current.result))
+        }
+    }
+
+    fun installGpu(name: String) {
+        viewModelScope.launch {
+            val current = _gpu.value[name] ?: GpuUi()
+            val plan = current.plan ?: return@launch
+            _gpu.value = _gpu.value + (name to current.copy(busy = true, result = null))
+            val error = GpuSetup.install(name, plan)
+            val after = runCatching { GpuSetup.container(name) }.getOrNull()
+            val device = _gpu.value[name]?.device
+            val fresh = if (device != null && after != null) GpuSetup.plan(device, after) else plan
+            _gpu.value = _gpu.value + (name to GpuUi(
+                device = device,
+                container = after,
+                plan = fresh,
+                busy = false,
+                result = error ?: "Installed and checked: the container now has the PanVK driver.",
+            ))
+        }
+    }
+
     private val _net = MutableStateFlow<Map<String, NetReport>>(emptyMap())
     val net: StateFlow<Map<String, NetReport>> = _net
 
