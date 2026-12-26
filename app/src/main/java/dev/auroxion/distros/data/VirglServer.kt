@@ -379,6 +379,12 @@ object VirglServer {
         val script = """
 #!/bin/sh
 host="/.old_root$SOCKET"
+gl=no
+for f in /usr/lib/libEGL.so* /usr/lib/*/libEGL.so* /usr/lib/libgallium*.so*; do
+  [ -e "${'$'}f" ] && gl=yes
+done
+dri=${'$'}(ls /usr/lib/dri 2>/dev/null | head -n 4 | tr '\n' ' ')
+echo "GL=${'$'}gl DRI=${'$'}dri"
 if [ -S /tmp/.virgl_test ]; then echo "RESULT=already_in_container"; exit 0; fi
 if [ ! -e /.old_root ]; then
   echo "RESULT=no_old_root"
@@ -413,6 +419,19 @@ fi
             out.contains("RESULT=mounted_but_not_a_socket") -> "the bind succeeded but /tmp/.virgl_test is not a socket"
             out.isBlank() -> "the container did not answer"
             else -> out.take(300)
+        }
+        // Whether the container has a GL to speak virpipe at all. Informational: an
+        // image without one draws with pixman, which is a fact about the image, not a
+        // failure of this launch.
+        val glLine = out.lines().firstOrNull { it.startsWith("GL=") }.orEmpty()
+        if (glLine.isNotBlank()) {
+            val hasGl = glLine.contains("GL=yes")
+            Journal.record(
+                "GL in '$name' for VirGL",
+                0,
+                if (hasGl) "the container has a GL stack (" + glLine.removePrefix("GL=yes ").trim() + "), so virpipe has something to talk to"
+                else "this image has no GL stack (no libEGL, no gallium), so the desktop draws with pixman whatever the socket does",
+            )
         }
         Journal.record(
             "VirGL socket in '$name'",
