@@ -504,22 +504,50 @@ class LaunchService : Service() {
                     if (!takeoverWanted) {
                         // No -t: the guest is shown with Android still up, and -n names a
                         // container that has to be running already, so the app starts it.
-                        val config = runCatching { Ds.config(name) }.getOrDefault(emptyMap())
-                        val hasZygoneBind = config["bind_mounts"]?.contains("/run/zygone") == true
-                        if (!Ds.isRunning(name)) {
-                            Registry.launch(
-                                LaunchState(
-                                    name,
-                                    LaunchStage.Start,
-                                    if (hasZygoneBind) "Starting the container" else "Starting it with zygone's folder bound at /run/zygone",
+                        val hasZygoneBind = runCatching { Ds.hasZygoneBind(name) }.getOrDefault(false)
+                        val wasRunning = Ds.isRunning(name)
+                        when {
+                            wasRunning && !hasZygoneBind -> {
+                                // zygone needs the container's /run/zygone to be its own
+                                // folder, and the bind is fixed when the container starts.
+                                // His phosh image carried it in its config; a container
+                                // that does not (ztmetro) gets it here, once, instead of
+                                // failing later at the desktop with no socket to connect to.
+                                Registry.launch(
+                                    LaunchState(name, LaunchStage.Start, "Running without zygone's folder; restarting it once to bind /run/zygone")
                                 )
-                            )
-                            notify(buildNotification(name, "Starting the container", showActions = false))
-                            val r = Ds.startWithZygoneBind(name)
-                            if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
-                        } else {
-                            Registry.launch(LaunchState(name, LaunchStage.Start, "Already running, with zygone's folder bound in"))
+                                notify(buildNotification(name, "Restarting it to give it zygone's folder", showActions = false))
+                                Journal.record(
+                                    "zygone's folder for '$name'",
+                                    0,
+                                    "its settings had no /run/zygone, so it is restarted once with --bind ${Zy.GUEST}:/run/zygone; " +
+                                        "Droidspaces keeps that bind in its settings afterwards",
+                                )
+                                Ds.stop(name)
+                                val r = Ds.startWithBind(name)
+                                if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
+                            }
+                            wasRunning -> Registry.launch(LaunchState(name, LaunchStage.Start, "Already running, with zygone's folder bound in"))
+                            else -> {
+                                Registry.launch(
+                                    LaunchState(
+                                        name,
+                                        LaunchStage.Start,
+                                        if (hasZygoneBind) "Starting the container" else "Starting it with zygone's folder bound at /run/zygone",
+                                    )
+                                )
+                                notify(buildNotification(name, "Starting the container", showActions = false))
+                                val r = if (hasZygoneBind) Ds.startWithZygoneBind(name) else Ds.startWithBind(name)
+                                if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
+                            }
                         }
+                        val nowBound = runCatching { Ds.hasZygoneBind(name) }.getOrDefault(false)
+                        Journal.record(
+                            "zygone's folder in '$name' settings",
+                            if (nowBound) 0 else 1,
+                            if (nowBound) "${Zy.GUEST} -> /run/zygone"
+                            else "still missing from the container's settings after the start",
+                        )
                     }
                     Registry.launch(
                         LaunchState(
@@ -551,8 +579,7 @@ class LaunchService : Service() {
                     val stayedUp = stayedUp(name)
                     if (stayedUp != null) return@launch failed(name, LaunchStage.Start, stayedUp)
                 } else {
-                    val config = runCatching { Ds.config(name) }.getOrDefault(emptyMap())
-                    val hasZygoneBind = config["bind_mounts"]?.contains("/run/zygone") == true
+                    val hasZygoneBind = runCatching { Ds.hasZygoneBind(name) }.getOrDefault(false)
                     val running = Ds.isRunning(name)
                     when {
                         // Attach is not a second way of starting the same thing: it
@@ -582,8 +609,13 @@ class LaunchService : Service() {
                             // reach the socket. Restart it once, with the bind.
                             Registry.launch(LaunchState(name, LaunchStage.Start, "Running without zygone's folder; restarting it once to add it"))
                             notify(buildNotification(name, "Restarting it to give it zygone's folder", showActions = false))
+                            Journal.record(
+                                "zygone's folder for '$name'",
+                                0,
+                                "its settings had no /run/zygone, so it is restarted once with --bind ${Zy.GUEST}:/run/zygone",
+                            )
                             Ds.stop(name)
-                            val r = Ds.startWithZygoneBind(name)
+                            val r = Ds.startWithBind(name)
                             if (!r.ok) return@launch failed(name, LaunchStage.Start, startFailure(name, r.output))
                         }
 

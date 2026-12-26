@@ -193,6 +193,16 @@ object Ds {
             .toMap()
     }
 
+    /**
+     * Whether the container's own settings carry zygone's folder.
+     *
+     * Read from the config file itself, not from the parsed map: Droidspaces can
+     * write one bind_mounts line per mount, and a map keeps only the last one.
+     */
+    suspend fun hasZygoneBind(name: String): Boolean =
+        Shell.su("grep -q '/run/zygone' '${configPath(name)}' 2>/dev/null && echo yes || echo no")
+            .output.contains("yes")
+
     suspend fun configExists(name: String): Boolean =
         Shell.su("test -f '${configPath(name)}' && echo yes || echo no").output.contains("yes")
 
