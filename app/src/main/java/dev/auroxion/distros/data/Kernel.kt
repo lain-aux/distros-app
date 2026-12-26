@@ -18,6 +18,8 @@ data class KernelFacts(
     val userNamespaces: Boolean?,
     val macvlan: Boolean?,
     val ipv6Nat: Boolean?,
+    /** The running kernel's release string, for the log only. Nothing compares it. */
+    val release: String = "",
 ) {
     /** One line, only for what is missing, so a kernel build has a target list. */
     val missing: String
@@ -39,10 +41,18 @@ object Kernel {
         // The file exists only when the kernel was built with user namespaces, and a 0
         // in it means they are switched off system-wide. Either way bwrap cannot make
         // one, which is what the glycin loader needs.
-        val raw = Shell.su("cat /proc/sys/user/max_user_namespaces 2>/dev/null").output.trim()
+        // Three answers, not two: absent, present and positive, or unreadable. A read
+        // that fails must not be reported as "the kernel lacks it", which is what an
+        // empty string used to mean.
+        val rawOut = Shell.su(
+            "if [ -f /proc/sys/user/max_user_namespaces ]; then cat /proc/sys/user/max_user_namespaces; " +
+                "else echo __NOFILE__; fi",
+        ).output
+        val raw = rawOut.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
         val userNs = when {
-            raw.isEmpty() -> false
-            else -> raw.toLongOrNull()?.let { it > 0 }
+            raw == "__NOFILE__" -> false
+            raw.toLongOrNull() != null -> raw.toLong() > 0
+            else -> null
         }
         val mac = Shell.su(
             "grep -c macvlan_link_ops /proc/kallsyms 2>/dev/null; ls -d /sys/module/macvlan 2>/dev/null",
@@ -56,6 +66,8 @@ object Kernel {
         val ip6 = Shell.su(
             "grep -qx nat /proc/net/ip6_tables_names 2>/dev/null && echo yes || echo no",
         ).output.contains("yes")
-        return KernelFacts(userNs, macvlan, ip6)
+        val release = Shell.su("uname -r").output.lines()
+            .map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+        return KernelFacts(userNs, macvlan, ip6, release)
     }
 }

@@ -341,6 +341,28 @@ class LaunchService : Service() {
                     }
                 // Attach mode uses the container exactly as it is: its config is not
                 // ours to change in that mode, so the VirGL key is left alone.
+                // Which kernel is running, recorded once per launch: the phone's kernel
+                // changed under this app before, and a log that does not say which one it
+                // ran on cannot be compared with the next one.
+                runCatching { dev.auroxion.distros.data.Kernel.facts() }.getOrNull()?.let { k ->
+                    Journal.record(
+                        "kernel for '$name': ${k.release.ifBlank { "unreadable" }}",
+                        0,
+                        "user namespaces " + when (k.userNamespaces) {
+                            true -> "present"
+                            false -> "absent"
+                            null -> "unreadable"
+                        } + " · macvlan " + when (k.macvlan) {
+                            true -> "present"
+                            false -> "absent"
+                            null -> "unknown"
+                        } + " · IPv6 NAT " + when (k.ipv6Nat) {
+                            true -> "present"
+                            false -> "absent"
+                            null -> "unknown"
+                        },
+                    )
+                }
                 val attachOnly = (
                     dev.auroxion.distros.data.SafePrefs.string(
                         getSharedPreferences("distros", 0), "launch_mode_$name",
