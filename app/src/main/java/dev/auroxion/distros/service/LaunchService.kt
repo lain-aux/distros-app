@@ -376,10 +376,12 @@ class LaunchService : Service() {
                 // inside the block that flips Droidspaces' own enable_virgl key, so on a
                 // container where that key was already on, nothing started it and nothing
                 // said so: that is why the log had no "listening" and no "not listening".
+                var serverState: dev.auroxion.distros.data.VirglServer.State? = null
                 if (!attachOnly && graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
                     val server = runCatching {
                         dev.auroxion.distros.data.VirglServer.ensureRunning(applicationContext)
                     }.getOrNull()
+                    serverState = server
                     if (server?.phase != dev.auroxion.distros.data.VirglServer.Phase.Listening) {
                         Journal.record(
                             "VirGL server for '$name' is not listening",
@@ -427,13 +429,7 @@ class LaunchService : Service() {
                     0,
                     serverNote ?: "Termux's own VirGL package is installed at the path Droidspaces reads",
                 )
-                Journal.record(
-                    "graphics for '$name': asked ${graphics.asked.label}, using ${graphics.resolved.label}",
-                    if (graphics.fellBack) 1 else 0,
-                    graphics.why + " · phone: " + gHost.summary +
-                        " · termux: " + dev.auroxion.distros.data.Graphics.termuxLine(gHost) +
-                        if (graphics.env.isEmpty()) "" else " · " + graphics.env.joinToString(" ") { "${it.first}=${it.second}" },
-                )
+                journalGraphics(name, graphics, gHost, serverState)
                 // Everything below that touches a container goes through droidspacesd
                 // when one is serving, and droidspacesd runs it in its own SELinux
                 // domain. Without it the CLI does the work in this shell's domain and
@@ -646,66 +642,24 @@ class LaunchService : Service() {
                 // what he types in the distro's terminal. Then a zygone unit, if the
                 // image ships one. Then a desktop this app knows how to start with the
                 // environment zygone's own units set.
-                val overrideCommand = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_cmd_$name")
-                val overrideUser = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_user_$name") ?: "root"
                 val units = runCatching { DesktopLauncher.units(name) }.getOrDefault(emptyList())
-                // Which desktop: what he typed, else the one he picked last time, else
-                // the only one found, else a question. The app starts the desktop
-                // itself, so an image's wrapper is never the path.
-                val wantedDesktop = intent.getStringExtra(EXTRA_DESKTOP)
-                val storedDesktop = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_id_$name")
-                val found = if (overrideCommand == null && units.isEmpty()) {
-                    runCatching { DesktopLauncher.detect(name) }.getOrDefault(emptyList())
-                } else emptyList()
-                if (wantedDesktop != null) prefs.edit().putString("desktop_id_$name", wantedDesktop).apply()
-                val picked = when {
-                    wantedDesktop != null -> found.firstOrNull { it.id == wantedDesktop }
-                    storedDesktop != null -> found.firstOrNull { it.id == storedDesktop }
-                    found.size == 1 -> found.first()
-                    else -> null
-                }
-                if (overrideCommand == null && units.isEmpty() && picked == null && found.size > 1) {
-                    Journal.record(
-                        "desktop for '$name': ${found.size} found, waiting for a choice",
-                        0,
-                        found.joinToString(", ") { "${it.label} (${it.plan.command})" },
-                    )
-                    Registry.launch(
-                        LaunchState(
-                            name,
-                            LaunchStage.Desktop,
-                            "More than one desktop is installed: pick the one to start",
-                            choices = found.map { dev.auroxion.distros.data.DesktopChoice(it.id, it.label) },
-                            finished = true,
-                        )
-                    )
-                    return@launch
-                }
-                // No image script starts the desktop any more: the compositor is
-                // exec'd by the app, with its own flags and its own environment.
-                val plan = when {
-                    // A command he set on the distro's screen wins over everything.
-                    overrideCommand != null -> DesktopLauncher.Plan(overrideCommand, overrideUser, "your setting")
-                    // A zygone unit in the image is zygone's own documented path.
-                    units.isNotEmpty() -> DesktopLauncher.Plan(null, overrideUser, "the image's zygone unit")
-                    picked != null -> picked.plan
-                    else -> DesktopLauncher.Plan(null, overrideUser, "nothing found")
-                }
-
+                val pick = resolveDesktop(name, prefs, intent.getStringExtra(EXTRA_DESKTOP), units)
+                if (pick.ask) return@launch
+                val plan = pick.plan
                 // A command set on the distro's screen is used exactly as written, so
                 // when it is not in the container that is the whole answer: say which
                 // field it came from and what it is missing, instead of starting a path
                 // that cannot run and reporting the shell's error afterwards.
-                if (overrideCommand != null && overrideCommand.startsWith("/")) {
+                if (pick.override != null && pick.override.startsWith("/")) {
                     val there = runCatching {
-                        Shell.su("${Ds.BIN} --name='$name' run 'test -x $overrideCommand && echo yes || echo no'", 20_000)
+                        Shell.su("${Ds.BIN} --name='$name' run 'test -x ${pick.override} && echo yes || echo no'", 20_000)
                             .output.contains("yes")
                     }.getOrDefault(true)
                     if (!there) {
                         return@launch failed(
                             name,
                             LaunchStage.Desktop,
-                            "The command set for $name on its own screen is $overrideCommand, and there is no such executable in the container.\n\n" +
+                            "The command set for $name on its own screen is ${pick.override}, and there is no such executable in the container.\n\n" +
                                 "That field is used exactly as written, so it needs the real path: the desktop's own start command as it is inside this container. " +
                                 "Clear it to let the app look for a desktop instead.",
                         )
@@ -732,7 +686,7 @@ class LaunchService : Service() {
                     }
                     Registry.launch(LaunchState(name, LaunchStage.Desktop, "Waiting for the container's init"))
                     notify(buildNotification(name, "Waiting for the container", showActions = false))
-                    val notReady = awaitDesktopReady(name)
+                    val notReady = awaitDesktopReady(name, graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL)
                     if (notReady != null) return@launch failed(name, LaunchStage.Desktop, notReady)
                     if (plan.command == null) {
                         Journal.record(
@@ -1150,13 +1104,103 @@ class LaunchService : Service() {
             (if (log.isBlank()) "" else "\n\nIts own output:\n" + log.trim().take(600))
     }
 
-    private suspend fun awaitDesktopReady(name: String): String? {
+    /**
+     * The graphics line, written after the server has been started.
+     *
+     * The choice's own sentence is resolved before the server exists, so it says
+     * "nothing is listening yet" by design. By the time this runs the answer is known,
+     * and the line says what is true now instead of repeating what was true when the
+     * choice was made.
+     */
+    /** What the launch resolved to start, and whether it stopped to ask. */
+    private data class DesktopPick(
+        val plan: DesktopLauncher.Plan,
+        val ask: Boolean = false,
+        val override: String? = null,
+    )
+
+    /**
+     * Which desktop this launch starts: what he typed, else the one he picked last
+     * time, else the only one found, else a question. The app starts the desktop
+     * itself, so an image's wrapper is never the path.
+     */
+    private suspend fun resolveDesktop(
+        name: String,
+        prefs: android.content.SharedPreferences,
+        wanted: String?,
+        units: List<String>,
+    ): DesktopPick {
+        val overrideCommand = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_cmd_$name")
+        val overrideUser = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_user_$name") ?: "root"
+        val stored = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_id_$name")
+        val found = if (overrideCommand == null && units.isEmpty()) {
+            runCatching { DesktopLauncher.detect(name) }.getOrDefault(emptyList())
+        } else emptyList()
+        if (wanted != null) prefs.edit().putString("desktop_id_$name", wanted).apply()
+        val picked = when {
+            wanted != null -> found.firstOrNull { it.id == wanted }
+            stored != null -> found.firstOrNull { it.id == stored }
+            found.size == 1 -> found.first()
+            else -> null
+        }
+        if (overrideCommand == null && units.isEmpty() && picked == null && found.size > 1) {
+            Journal.record(
+                "desktop for '$name': ${found.size} found, waiting for a choice",
+                0,
+                found.joinToString(", ") { "${it.label} (${it.plan.command})" },
+            )
+            Registry.launch(
+                LaunchState(
+                    name,
+                    LaunchStage.Desktop,
+                    "More than one desktop is installed: pick the one to start",
+                    choices = found.map { dev.auroxion.distros.data.DesktopChoice(it.id, it.label) },
+                    finished = true,
+                )
+            )
+            return DesktopPick(DesktopLauncher.Plan(null, overrideUser, "waiting for a choice"), ask = true)
+        }
+        val plan = when {
+            overrideCommand != null -> DesktopLauncher.Plan(overrideCommand, overrideUser, "your setting")
+            units.isNotEmpty() -> DesktopLauncher.Plan(null, overrideUser, "the image's zygone unit")
+            picked != null -> picked.plan
+            else -> DesktopLauncher.Plan(null, overrideUser, "nothing found")
+        }
+        return DesktopPick(plan, override = overrideCommand)
+    }
+
+    private suspend fun journalGraphics(
+        name: String,
+        graphics: dev.auroxion.distros.data.Graphics.Resolution,
+        host: dev.auroxion.distros.data.Graphics.Host,
+        server: dev.auroxion.distros.data.VirglServer.State?,
+    ) {
+        val whyNow = if (server?.phase == dev.auroxion.distros.data.VirglServer.Phase.Listening)
+            "VirGL is on and the app's own server is listening at " +
+                dev.auroxion.distros.data.VirglServer.SOCKET + " (pid " + server.pid.ifBlank { "unknown" } + ")"
+        else graphics.why
+        Journal.record(
+            "graphics for '$name': asked ${graphics.asked.label}, using ${graphics.resolved.label}",
+            if (graphics.fellBack) 1 else 0,
+            whyNow + " · phone: " + host.summary +
+                " · termux: " + dev.auroxion.distros.data.Graphics.termuxLine(host) +
+                if (graphics.env.isEmpty()) "" else " · " + graphics.env.joinToString(" ") { "${it.first}=${it.second}" },
+        )
+    }
+
+    private suspend fun awaitDesktopReady(name: String, virgl: Boolean = false): String? {
         var waited = 0
         while (waited < 60) {
             if (!runCatching { Ds.isRunning(name) }.getOrDefault(false)) {
                 return "the container did not stay up, so no desktop could start in it"
             }
-            if (runCatching { Ds.guestSocket(name) }.getOrDefault(false)) return null
+            if (runCatching { Ds.guestSocket(name) }.getOrDefault(false)) {
+                // With the container up, one line of evidence about the VirGL socket:
+                // what the host has, what the container can see at the path Droidspaces
+                // looks at, and what it can see at the path a client uses.
+                if (virgl) runCatching { dev.auroxion.distros.data.VirglServer.bridgeReport(name) }
+                return null
+            }
             delay(1_000)
             waited++
         }

@@ -60,7 +60,12 @@ object DesktopLauncher {
         Recipe("weston", "/usr/bin/weston", "Weston", false),
         // ztOS's ztMETRO shell. Its image installs it in /usr/local/bin, and it is
         // started directly: the image's /usr/local/bin/desktop wrapper is not used.
-        Recipe("ztmetro", "/usr/local/bin/ztmetro", "ztMETRO", false),
+        // ztMETRO refuses to run nested unless it is told: it says so itself,
+        // "in a window on another desktop without ZTMETRO_NESTED=1". Nested is exactly
+        // what it is here, a Wayland client of zygone's socket, and the image's own
+        // wrapper used to set this.
+        Recipe("ztmetro", "/usr/local/bin/ztmetro", "ztMETRO", false,
+            env = mapOf("ZTMETRO_NESTED" to "1")),
     )
 
     /** One desktop found in a container, ready to start. */

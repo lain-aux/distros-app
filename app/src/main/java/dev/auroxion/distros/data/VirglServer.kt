@@ -360,6 +360,29 @@ object VirglServer {
         return state(context).copy(phase = Phase.Failed, log = lastLog)
     }
 
+    /**
+     * What the container can actually see of the VirGL socket, and what the host has.
+     *
+     * Droidspaces bridges the host socket into a container at /tmp/.virgl_test, and
+     * its own check looks for it at /.old_root/data/data/com.termux/files/usr/tmp/
+     * .virgl_test after pivot_root. When it says "socket not found" while the host
+     * socket exists, one of these is the reason: the old root is not where it looks,
+     * the path cannot be traversed from inside, or the file is not the socket it
+     * expects. This line is the evidence, taken from inside the container.
+     */
+    suspend fun bridgeReport(name: String): String {
+        val script =
+            "h=\$(test -S '$SOCKET' && echo yes || echo no); " +
+                "o=\$(test -d /.old_root && echo yes || echo no); " +
+                "p=\$(test -S '/.old_root$SOCKET' && echo yes || echo no); " +
+                "c=\$(test -S '/tmp/.virgl_test' && echo yes || echo no); " +
+                "d=\$(ls -ld /.old_root 2>/dev/null | awk '{print \$1, \$3, \$4}'); " +
+                "echo \"host=\$h oldroot=\$o at_oldroot=\$p in_container=\$c perms=\$d\""
+        val out = Shell.su("${Ds.BIN} --name='$name' run '$script'", 25_000).output.trim()
+        Journal.record("VirGL bridge in '$name'", 0, out.ifBlank { "the container did not answer" })
+        return out
+    }
+
     /** One shell, for the refresh path: stops the app's server if it is up. The
      * pattern only matches this app's own binary, so a Termux-started server is
      * never touched. */
