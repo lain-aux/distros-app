@@ -680,15 +680,27 @@ class LaunchService : Service() {
                 if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.Software &&
                     plan.wlroots && plan.command != null
                 ) {
-                    plan = plan.copy(
-                        env = plan.env + ("WLR_RENDERER" to "gles2") + ("WLR_RENDERER_FORCE_SOFTWARE" to "1"),
-                    )
-                    Journal.record(
-                        "wlroots software renderer for '$name'",
-                        0,
-                        "WLR_RENDERER=gles2 and WLR_RENDERER_FORCE_SOFTWARE=1, so wlroots makes a GLES2 renderer " +
-                            "on mesa's software device instead of failing on the missing DRM node",
-                    )
+                    if (plan.needsGles2) {
+                        plan = plan.copy(
+                            env = plan.env + ("WLR_RENDERER" to "gles2") + ("WLR_RENDERER_FORCE_SOFTWARE" to "1"),
+                        )
+                        Journal.record(
+                            "wlroots software renderer for '$name'",
+                            0,
+                            "this desktop refuses a non-GLES2 renderer, so WLR_RENDERER=gles2 and " +
+                                "WLR_RENDERER_FORCE_SOFTWARE=1 give it one on mesa's software device, with no DRM node",
+                        )
+                    } else {
+                        // Left alone on purpose: wlroots chooses pixman, the shm allocator
+                        // applies, and the wayland backend's shm swapchain works without a
+                        // DRM node and without linux-dmabuf. Forcing gles2 here would take
+                        // the udmabuf allocator and dead-end at the swapchain.
+                        Journal.record(
+                            "wlroots renderer for '$name'",
+                            0,
+                            "left to choose: it picks pixman, whose shm buffers need no DRM node and no linux-dmabuf",
+                        )
+                    }
                 }
 
                 var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")

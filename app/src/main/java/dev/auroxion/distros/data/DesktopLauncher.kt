@@ -35,6 +35,11 @@ object DesktopLauncher {
         /** Whether this desktop's renderer is wlroots, which is what decides if
          * WLR_RENDERER and WLR_RENDERER_FORCE_SOFTWARE mean anything to it. */
         val wlroots: Boolean = false,
+        /** Whether this desktop refuses to run without a GLES2 renderer. ztMETRO does
+         * (it asserts on a non-GLES2 renderer), so it is the only one the app forces a
+         * renderer for; every other wlroots desktop is left to choose pixman, whose shm
+         * swapchain works on a phone with no DRM node. */
+        val needsGles2: Boolean = false,
     )
 
     /** One desktop the app can start by itself: its real binary, its own arguments,
@@ -47,6 +52,7 @@ object DesktopLauncher {
         val args: String = "",
         val env: Map<String, String> = emptyMap(),
         val wlroots: Boolean = false,
+        val needsGles2: Boolean = false,
     )
 
     private val RECIPES = listOf(
@@ -69,7 +75,7 @@ object DesktopLauncher {
         // what it is here, a Wayland client of zygone's socket, and the image's own
         // wrapper used to set this.
         Recipe("ztmetro", "/usr/local/bin/ztmetro", "ztMETRO", false,
-            env = mapOf("ZTMETRO_NESTED" to "1"), wlroots = true),
+            env = mapOf("ZTMETRO_NESTED" to "1"), wlroots = true, needsGles2 = true),
     )
 
     /** One desktop found in a container, ready to start. */
@@ -183,6 +189,7 @@ object DesktopLauncher {
                         args = recipe.args,
                         env = recipe.env,
                         wlroots = recipe.wlroots,
+                        needsGles2 = recipe.needsGles2,
                     ),
                 )
             }
