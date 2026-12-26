@@ -361,26 +361,66 @@ object VirglServer {
     }
 
     /**
-     * What the container can actually see of the VirGL socket, and what the host has.
+     * Puts the socket inside the container at /tmp/.virgl_test, which is what
+     * Droidspaces' own bridge would have done.
      *
-     * Droidspaces bridges the host socket into a container at /tmp/.virgl_test, and
-     * its own check looks for it at /.old_root/data/data/com.termux/files/usr/tmp/
-     * .virgl_test after pivot_root. When it says "socket not found" while the host
-     * socket exists, one of these is the reason: the old root is not where it looks,
-     * the path cannot be traversed from inside, or the file is not the socket it
-     * expects. This line is the evidence, taken from inside the container.
+     * Droidspaces looks for the host socket at `/.old_root/data/data/com.termux/files/
+     * usr/tmp/.virgl_test` after pivot_root and skips the bridge when that check
+     * fails, which it does on this phone even while the host socket is listening. So
+     * the app does the same mount itself, from inside the container, and measures
+     * each step: a plain existence check on the old root, the socket under it, the
+     * bind, and the socket at the path a client uses.
+     *
+     * The script is written into the container and run by name. It used to be one
+     * quoted string, and nested quotes turned it into "Failed to execute command: No
+     * such file or directory" in his journal.
      */
-    suspend fun bridgeReport(name: String): String {
-        val script =
-            "h=\$(test -S '$SOCKET' && echo yes || echo no); " +
-                "o=\$(test -d /.old_root && echo yes || echo no); " +
-                "p=\$(test -S '/.old_root$SOCKET' && echo yes || echo no); " +
-                "c=\$(test -S '/tmp/.virgl_test' && echo yes || echo no); " +
-                "d=\$(ls -ld /.old_root 2>/dev/null | awk '{print \$1, \$3, \$4}'); " +
-                "echo \"host=\$h oldroot=\$o at_oldroot=\$p in_container=\$c perms=\$d\""
-        val out = Shell.su("${Ds.BIN} --name='$name' run '$script'", 25_000).output.trim()
-        Journal.record("VirGL bridge in '$name'", 0, out.ifBlank { "the container did not answer" })
-        return out
+    suspend fun bridgeInto(name: String): String {
+        val script = """
+#!/bin/sh
+host="/.old_root$SOCKET"
+if [ -S /tmp/.virgl_test ]; then echo "RESULT=already_in_container"; exit 0; fi
+if [ ! -e /.old_root ]; then
+  echo "RESULT=no_old_root"
+  echo "old_root_missing"
+  exit 0
+fi
+if [ ! -S "${'$'}host" ]; then
+  echo "RESULT=host_socket_not_visible_under_old_root"
+  echo "old_root=$(ls -ld /.old_root 2>/dev/null | awk '{print ${'$'}1, ${'$'}3, ${'$'}4}')"
+  echo "data_dir=$(ls -ld /.old_root/data/data 2>/dev/null | awk '{print ${'$'}1, ${'$'}3}')"
+  exit 0
+fi
+[ -e /tmp/.virgl_test ] || : > /tmp/.virgl_test
+if mount --bind "${'$'}host" /tmp/.virgl_test 2>/tmp/.virgl-mount.err; then
+  if [ -S /tmp/.virgl_test ]; then echo "RESULT=mounted"; else echo "RESULT=mounted_but_not_a_socket"; fi
+else
+  echo "RESULT=mount_failed"
+  echo "err=$(cat /tmp/.virgl-mount.err 2>/dev/null)"
+fi
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val path = "/tmp/.distros-virgl-bridge.sh"
+        Shell.su("${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > $path; chmod 700 $path'", 40_000)
+        val out = Shell.su("${Ds.BIN} --name='$name' run 'sh $path'", 60_000).output.trim()
+        val line = when {
+            out.contains("RESULT=mounted") -> "the socket is mounted at /tmp/.virgl_test inside the container; Droidspaces' own bridge had skipped it"
+            out.contains("RESULT=already_in_container") -> "the socket was already at /tmp/.virgl_test inside the container"
+            out.contains("RESULT=no_old_root") -> "the container has no /.old_root, so Droidspaces' own check can never find the host socket"
+            out.contains("RESULT=host_socket_not_visible_under_old_root") ->
+                "the host socket is not visible under /.old_root from inside the container, so it could not be mounted"
+            out.contains("RESULT=mount_failed") -> "the bind of the host socket into the container failed"
+            out.contains("RESULT=mounted_but_not_a_socket") -> "the bind succeeded but /tmp/.virgl_test is not a socket"
+            out.isBlank() -> "the container did not answer"
+            else -> out.take(300)
+        }
+        Journal.record(
+            "VirGL socket in '$name'",
+            if (out.contains("RESULT=mounted") || out.contains("RESULT=already_in_container")) 0 else 1,
+            line + (if (out.contains("RESULT=mounted") || out.contains("RESULT=already_in_container")) ""
+            else " · " + out.lines().filterNot { it.startsWith("RESULT=") }.joinToString(" ").trim()),
+        )
+        return line
     }
 
     /** One shell, for the refresh path: stops the app's server if it is up. The

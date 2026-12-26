@@ -1198,7 +1198,7 @@ class LaunchService : Service() {
                 // With the container up, one line of evidence about the VirGL socket:
                 // what the host has, what the container can see at the path Droidspaces
                 // looks at, and what it can see at the path a client uses.
-                if (virgl) runCatching { dev.auroxion.distros.data.VirglServer.bridgeReport(name) }
+                if (virgl) runCatching { dev.auroxion.distros.data.VirglServer.bridgeInto(name) }
                 return null
             }
             delay(1_000)
