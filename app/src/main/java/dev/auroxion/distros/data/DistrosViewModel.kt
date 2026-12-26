@@ -80,6 +80,8 @@ data class Settings(
 data class ZygoneState(
     val installed: Boolean = false,
     val version: String? = null,
+    /** The hash of the installed program, so the build on the phone is identifiable. */
+    val sha256: String? = null,
     val daemonRunning: Boolean = false,
     val autoUpdate: Boolean = false,
     val lastCheckedAt: Long = 0L,
@@ -182,50 +184,45 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshZygone() {
         viewModelScope.launch {
             val installed = Zy.present()
-            val version = if (installed) ZygoneManager.installedVersion() else null
+            val found = if (installed) ZygoneManager.installed() else null
             val status = if (installed) Zy.status() else Zy.Status(false, "not installed")
             _zygone.value = _zygone.value.copy(
                 installed = installed,
-                version = version,
+                version = found?.version,
+                sha256 = found?.sha256,
                 daemonRunning = status.daemonRunning,
             )
         }
     }
 
+    /** Updates are off: the app carries its own zygone and never replaces it. */
     fun setZygoneAutoUpdate(enabled: Boolean) {
-        prefs.edit().putBoolean("zygone_auto_update", enabled).apply()
-        _zygone.value = _zygone.value.copy(autoUpdate = enabled)
-        if (enabled) checkZygoneNow()
+        prefs.edit().putBoolean("zygone_auto_update", false).apply()
+        _zygone.value = _zygone.value.copy(autoUpdate = false)
     }
 
+    /**
+     * What is installed, and nothing from the network. zygone is this app's to
+     * carry, so "is there a newer one" is not a question it asks: it reports the
+     * version and the hash of the file it finds, and a program put there by hand is
+     * left alone.
+     */
     fun checkZygoneNow() {
-        if (_zygone.value.busy) return
         viewModelScope.launch {
-            _zygone.value = _zygone.value.copy(busy = true, stage = "Asking GitHub for the current release")
-            val result = runCatching { ZygoneManager.latestRelease() }
+            val found = ZygoneManager.installed()
             val now = System.currentTimeMillis()
             prefs.edit().putLong("zygone_last_checked", now).apply()
-            result.onSuccess { release ->
-                val installed = _zygone.value.version
-                _zygone.value = _zygone.value.copy(
-                    busy = false,
-                    stage = null,
-                    latest = release,
-                    lastCheckedAt = now,
-                    message = when {
-                        installed == null -> "The current release is ${release.tag}. zygone is not installed here yet."
-                        release.version == installed -> "${release.tag} is the current release, and it is what is installed."
-                        else -> "${release.tag} is out. Installed: $installed."
-                    },
-                )
-            }.onFailure { failure ->
-                _zygone.value = _zygone.value.copy(
-                    busy = false,
-                    stage = null,
-                    lastCheckedAt = now,
-                    message = "Could not read the release. ${Reasons.describe(failure)}",
-                )
-            }
+            _zygone.value = _zygone.value.copy(
+                busy = false,
+                stage = null,
+                lastCheckedAt = now,
+                installed = found != null,
+                version = found?.version,
+                sha256 = found?.sha256,
+                message = if (found == null)
+                    "No zygone is installed. The app carries one; Install puts it in place."
+                else "Installed: zygone ${found.version}, sha256 ${found.sha256.ifBlank { "unknown" }}. The app does not replace it.",
+            )
         }
     }
 
@@ -276,39 +273,30 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updateZygone() = installOrUpdateZygone(force = false)
 
+    /**
+     * Installs the zygone this app carries. No release lookup, no download: the
+     * build in the APK is the one that works on this phone, and asking GitHub for
+     * the latest would replace it with one that does not.
+     */
     private fun installOrUpdateZygone(force: Boolean) {
         if (_zygone.value.busy) return
         viewModelScope.launch {
-            _zygone.value = _zygone.value.copy(busy = true, stage = "Reading the current release", message = null)
-            val release = runCatching { ZygoneManager.latestRelease() }.getOrNull()
-            if (release == null) {
-                _zygone.value = _zygone.value.copy(busy = false, stage = null, message = "Could not read the release from GitHub.")
-                return@launch
-            }
-            val installed = _zygone.value.version
-            if (!force && installed != null && release.version == installed) {
-                _zygone.value = _zygone.value.copy(
-                    busy = false,
-                    stage = null,
-                    latest = release,
-                    message = "${release.tag} is already installed.",
-                )
-                return@launch
-            }
-            val result = ZygoneManager.installOrUpdate(release, getApplication<Application>().cacheDir) { stage ->
+            _zygone.value = _zygone.value.copy(busy = true, stage = "Installing the zygone this app carries", message = null)
+            val result = ZygoneManager.installBundled(getApplication(), getApplication<Application>().cacheDir) { stage ->
                 _zygone.value = _zygone.value.copy(stage = stage)
             }
             val now = System.currentTimeMillis()
             prefs.edit().putLong("zygone_last_checked", now).apply()
+            val found = ZygoneManager.installed()
             _zygone.value = _zygone.value.copy(
                 busy = false,
                 stage = null,
-                latest = release,
                 lastCheckedAt = now,
                 installed = result.version != null || _zygone.value.installed,
-                version = result.version ?: _zygone.value.version,
+                version = found?.version ?: result.version ?: _zygone.value.version,
+                sha256 = found?.sha256 ?: _zygone.value.sha256,
                 daemonRunning = if (result.error == null) true else _zygone.value.daemonRunning,
-                message = result.error ?: "zygone ${result.version ?: release.tag} is installed and its daemon is running.",
+                message = result.error ?: "zygone ${found?.version ?: result.version ?: ""} is installed, sha256 ${found?.sha256 ?: "unknown"}.",
             )
             refresh()
         }

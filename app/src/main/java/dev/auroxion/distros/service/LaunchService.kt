@@ -286,12 +286,12 @@ class LaunchService : Service() {
                 // 3. zygone is this app's to install, so a first launch does it here,
                 // as a stage the screen shows rather than a silent download.
                 if (!Zy.present()) {
-                    Registry.launch(LaunchState(name, LaunchStage.Zygone, "zygone is not installed yet; fetching its release"))
+                    // The app carries zygone now, so this is a copy out of its own
+                    // assets: no network, and nothing that could replace the build that
+                    // works on this phone with an upstream one that does not.
+                    Registry.launch(LaunchState(name, LaunchStage.Zygone, "zygone is not installed yet; putting the one this app carries in place"))
                     notify(buildNotification(name, "Installing zygone", showActions = false))
-                    val release = runCatching { ZygoneManager.latestRelease() }.getOrElse { failure ->
-                        return@launch failed(name, "zygone is missing and its release could not be read. ${Reasons.describe(failure)}")
-                    }
-                    val result = ZygoneManager.installOrUpdate(release, cacheDir) { stage ->
+                    val result = ZygoneManager.installBundled(applicationContext, cacheDir) { stage ->
                         Registry.launch(LaunchState(name, LaunchStage.Zygone, stage))
                         notify(buildNotification(name, stage, showActions = false))
                     }

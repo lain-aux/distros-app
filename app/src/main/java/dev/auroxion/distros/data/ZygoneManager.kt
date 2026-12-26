@@ -116,64 +116,108 @@ object ZygoneManager {
                     }
                 }
 
-                onStage("Taking the program out of the zip")
-                val extracted = File(cacheDir, "zygone.bin")
-                val extracted32 = File(cacheDir, "zygone-armhf.bin")
-                extractBinaries(zip, extracted, extracted32)
-                zip.delete()
-                if (!extracted.exists() && !extracted32.exists()) {
-                    return@withContext InstallResult(null, "The zip holds no bin/zygone. Nothing was replaced.")
-                }
-
-                // Which one runs on this kernel is zygone's own test: the 64-bit
-                // program answers on a 64-bit kernel, the armhf one where it does not.
-                onStage("Choosing the program this kernel runs")
-                val install = Shell.su(
-                    "mkdir -p ${Zy.HOME}/bin && " +
-                        "cp '${extracted.absolutePath}' /data/local/tmp/zygone.test64 2>/dev/null; " +
-                        "cp '${extracted32.absolutePath}' /data/local/tmp/zygone.test32 2>/dev/null; " +
-                        "chmod 0755 /data/local/tmp/zygone.test64 /data/local/tmp/zygone.test32 2>/dev/null; " +
-                        "if /data/local/tmp/zygone.test64 help >/dev/null 2>&1; then PICK=/data/local/tmp/zygone.test64; " +
-                        "elif /data/local/tmp/zygone.test32 help >/dev/null 2>&1; then PICK=/data/local/tmp/zygone.test32; " +
-                        "else PICK=; fi; " +
-                        "rm -f /data/local/tmp/zygone.test32; " +
-                        "if [ -z \"${'$'}PICK\" ]; then rm -f /data/local/tmp/zygone.test64; echo 'nobinary'; exit 0; fi; " +
-                        "OLD_START=0; if [ -x '${Zy.BIN}' ] && '${Zy.BIN}' help 2>/dev/null | grep -q '^  start'; then OLD_START=1; fi; " +
-                        "NEW_START=0; if \"${'$'}PICK\" help 2>/dev/null | grep -q '^  start'; then NEW_START=1; fi; " +
-                        "if [ \"${'$'}OLD_START\" = 1 ] && [ \"${'$'}NEW_START\" = 0 ]; then rm -f \"${'$'}PICK\"; echo 'kept-with-start'; exit 0; fi; " +
-                        "mv -f \"${'$'}PICK\" '${Zy.BIN}' && chmod 0755 '${Zy.BIN}' && chown 0:0 '${Zy.BIN}' && echo replaced",
-                    90_000,
-                )
-                extracted.delete()
-                extracted32.delete()
-                if (install.output.contains("nobinary")) {
-                    return@withContext InstallResult(null, "Neither program in the zip runs on this kernel. Nothing was replaced.")
-                }
-                if (install.output.contains("kept-with-start")) {
-                    return@withContext InstallResult(
-                        installedVersion(),
-                        "Kept the zygone that is already installed: this release has no start verb, and the one on the phone does. " +
-                            "`zygone start -n NAME` is the sequence that works here, so nothing was replaced.",
-                    )
-                }
-                if (!install.output.contains("replaced")) {
-                    return@withContext InstallResult(null, "Could not write ${Zy.BIN}: ${install.output.take(160)}")
-                }
-
-                onStage("Restarting the daemon")
-                val wasRunning = Zy.status().daemonRunning
-                Shell.su("${Zy.BIN} stop", 20_000)
-                val daemon = if (wasRunning) Shell.su("${Zy.BIN} daemon", 30_000) else ShellResult(0, "daemon was not running")
-                val version = installedVersion()
-                if (wasRunning && !daemon.ok) {
-                    return@withContext InstallResult(
-                        version,
-                        "The new program is in place but its daemon did not start: ${daemon.output.take(160)}",
-                    )
-                }
-                InstallResult(version)
+                installZip(zip, cacheDir, onStage)
             } catch (t: Throwable) {
                 InstallResult(null, t.message ?: "The update stopped")
+            }
+        }
+
+    /**
+     * The install steps, shared by the bundled zip and a downloaded one: take the
+     * two programs out, let zygone's own `help` decide which runs on this kernel,
+     * refuse a downgrade that loses the start verb, write it, restart the daemon.
+     */
+    private suspend fun installZip(zip: File, cacheDir: File, onStage: (String) -> Unit): InstallResult {
+            onStage("Taking the program out of the zip")
+            val extracted = File(cacheDir, "zygone.bin")
+            val extracted32 = File(cacheDir, "zygone-armhf.bin")
+            extractBinaries(zip, extracted, extracted32)
+            zip.delete()
+            if (!extracted.exists() && !extracted32.exists()) {
+                return InstallResult(null, "The zip holds no bin/zygone. Nothing was replaced.")
+            }
+
+            // Which one runs on this kernel is zygone's own test: the 64-bit
+            // program answers on a 64-bit kernel, the armhf one where it does not.
+            onStage("Choosing the program this kernel runs")
+            val install = Shell.su(
+                "mkdir -p ${Zy.HOME}/bin && " +
+                    "cp '${extracted.absolutePath}' /data/local/tmp/zygone.test64 2>/dev/null; " +
+                    "cp '${extracted32.absolutePath}' /data/local/tmp/zygone.test32 2>/dev/null; " +
+                    "chmod 0755 /data/local/tmp/zygone.test64 /data/local/tmp/zygone.test32 2>/dev/null; " +
+                    "if /data/local/tmp/zygone.test64 help >/dev/null 2>&1; then PICK=/data/local/tmp/zygone.test64; " +
+                    "elif /data/local/tmp/zygone.test32 help >/dev/null 2>&1; then PICK=/data/local/tmp/zygone.test32; " +
+                    "else PICK=; fi; " +
+                    "rm -f /data/local/tmp/zygone.test32; " +
+                    "if [ -z \"${'$'}PICK\" ]; then rm -f /data/local/tmp/zygone.test64; echo 'nobinary'; exit 0; fi; " +
+                    "OLD_START=0; if [ -x '${Zy.BIN}' ] && '${Zy.BIN}' help 2>/dev/null | grep -q '^  start'; then OLD_START=1; fi; " +
+                    "NEW_START=0; if \"${'$'}PICK\" help 2>/dev/null | grep -q '^  start'; then NEW_START=1; fi; " +
+                    "if [ \"${'$'}OLD_START\" = 1 ] && [ \"${'$'}NEW_START\" = 0 ]; then rm -f \"${'$'}PICK\"; echo 'kept-with-start'; exit 0; fi; " +
+                    "mv -f \"${'$'}PICK\" '${Zy.BIN}' && chmod 0755 '${Zy.BIN}' && chown 0:0 '${Zy.BIN}' && echo replaced",
+                90_000,
+            )
+            extracted.delete()
+            extracted32.delete()
+            if (install.output.contains("nobinary")) {
+                return InstallResult(null, "Neither program in the zip runs on this kernel. Nothing was replaced.")
+            }
+            if (install.output.contains("kept-with-start")) {
+                return InstallResult(
+                    installedVersion(),
+                    "Kept the zygone that is already installed: this release has no start verb, and the one on the phone does. " +
+                        "`zygone start -n NAME` is the sequence that works here, so nothing was replaced.",
+                )
+            }
+            if (!install.output.contains("replaced")) {
+                return InstallResult(null, "Could not write ${Zy.BIN}: ${install.output.take(160)}")
+            }
+
+            onStage("Restarting the daemon")
+            val wasRunning = Zy.status().daemonRunning
+            Shell.su("${Zy.BIN} stop", 20_000)
+            val daemon = if (wasRunning) Shell.su("${Zy.BIN} daemon", 30_000) else ShellResult(0, "daemon was not running")
+            val version = installedVersion()
+            if (wasRunning && !daemon.ok) {
+                return InstallResult(
+                    version,
+                    "The new program is in place but its daemon did not start: ${daemon.output.take(160)}",
+                )
+            }
+            return InstallResult(version)
+    }
+
+    /** The module zip this app carries. Installing from it never touches the network. */
+    private const val BUNDLED = "zygone-module.zip"
+
+    /** What is installed, said plainly: the version it reports and the hash of the file. */
+    data class Installed(val version: String, val sha256: String)
+
+    suspend fun installed(): Installed? {
+        if (!Zy.present()) return null
+        val version = installedVersion() ?: "unknown"
+        val hash = Shell.su("sha256sum '${Zy.BIN}' 2>/dev/null | awk '{print \$1}'", 15_000).output.trim()
+        return Installed(version, hash)
+    }
+
+    /**
+     * Installs the zygone this app ships, out of its own assets.
+     *
+     * The app no longer fetches zygone from GitHub: the build it carries is the one
+     * that works on this phone, and an update would silently replace it with an
+     * upstream one that does not. A program already at the path is only replaced
+     * when this is called explicitly; the launch path never installs over it.
+     */
+    suspend fun installBundled(context: android.content.Context, cacheDir: File, onStage: (String) -> Unit): InstallResult =
+        withContext(Dispatchers.IO) {
+            try {
+                onStage("Taking the zygone this app carries")
+                val zip = File(cacheDir, BUNDLED)
+                context.assets.open(BUNDLED).use { input ->
+                    zip.outputStream().use { out -> input.copyTo(out) }
+                }
+                installZip(zip, cacheDir, onStage)
+            } catch (t: Throwable) {
+                InstallResult(null, t.message ?: "The bundled install stopped")
             }
         }
 
