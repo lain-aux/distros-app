@@ -723,13 +723,21 @@ class LaunchService : Service() {
                         // cache the glycin loader binds, and whether bwrap can make a
                         // namespace as this account.
                         val probe = runCatching { DesktopLauncher.probeLoader(name, plan.user, desktopHome) }.getOrNull()
-                        val sandbox = probe?.bwrap
-                        val sandboxNote = when (sandbox) {
-                            true -> "bwrap works here, so the loader sandbox is left on"
-                            false -> "bwrap cannot make a namespace here" +
-                                (if (probe.detail.isBlank()) "" else " (${probe.detail})") +
-                                ", so the loader sandbox is off for this desktop"
-                            null -> "bwrap is not installed here, so the loader sandbox question does not arise"
+                        // The probe asks whether bwrap runs. The previous session's own
+                        // log says what actually happened to a desktop that died, and it
+                        // is the stronger evidence: a namespace hook can make the probe
+                        // pass while bwrap's full --unshare-all still fails.
+                        val evidence = runCatching { DesktopLauncher.sandboxEvidence(name) }.getOrNull()
+                        val sandbox = if (evidence != null) false else probe?.bwrap
+                        val sandboxNote = when {
+                            evidence != null ->
+                                "The last session's own log shows the image loader exiting 1 under bwrap, " +
+                                    "so the image and web sandboxes are off for this desktop: " + evidence
+                            sandbox == true -> "bwrap works here, so the loader sandbox is left on"
+                            sandbox == false -> "bwrap cannot run here" +
+                                (if (probe?.detail.isNullOrBlank()) "" else " (${probe.detail})") +
+                                ", so the image and web sandboxes are off for this desktop"
+                            else -> "bwrap is not installed here, so the loader sandbox question does not arise"
                         } + (if (probe?.cacheWritable == false)
                             "; and $desktopHome/.cache/glycin was not writable by ${plan.user}, which is the other candidate cause" else "")
                         val started = DesktopLauncher.start(name, plan, graphics, sandbox)

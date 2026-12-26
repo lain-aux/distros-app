@@ -367,6 +367,29 @@ object DesktopLauncher {
         return LoaderProbe(cacheOk, bwrap, why)
     }
 
+    /**
+     * The last session's own log, asked whether the sandbox is what killed it.
+     *
+     * The probe asks whether bwrap can run; this asks what actually happened to a
+     * desktop that died. A GTK session that ends with glycin's loader exiting 1 under
+     * bwrap is the same fault seen from the other end, and it survives the case where
+     * the probe passed: with a namespace hook installed, a bare namespace call
+     * succeeds while bwrap's full --unshare-all (proc mount, seccomp, re-exec) still
+     * fails.
+     */
+    suspend fun sandboxEvidence(name: String): String? {
+        val log = Shell.su(
+            "${Ds.BIN} --name='$name' run 'tail -n 400 /tmp/zygone-desktop.log 2>/dev/null'",
+            25_000,
+        ).output
+        val hit = log.lines().firstOrNull { line ->
+            line.contains("Loader process exited early") && line.contains("bwrap")
+        } ?: log.lines().firstOrNull { line ->
+            line.contains("glycin") && line.contains("bwrap") && line.contains("status '1'")
+        }
+        return hit?.trim()?.take(200)
+    }
+
     private fun base64(text: String): String =
         android.util.Base64.encodeToString(text.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
 
@@ -446,8 +469,27 @@ object DesktopLauncher {
                 append("i=0; while [ ! -S /tmp/.X11-unix/X1 ] && [ \$i -lt 100 ]; do sleep 0.1; i=\$((i+1)); done\n")
                 append("export DISPLAY=:1\n")
             }
-            if (hasDbus) append("exec /usr/bin/dbus-run-session -- ") else append("exec ")
-            append(command)
+            if (hasDbus) {
+                append("exec /usr/bin/dbus-run-session -- /tmp/zygone-session.sh\n")
+            } else {
+                append("exec ").append(command)
+                if (plan.args.isNotBlank()) append(" ").append(plan.args)
+                append("\n")
+            }
+        }
+
+        // The compositor, run inside the session bus. dbus-run-session execs it with
+        // our environment, but anything the session then starts through dbus
+        // activation gets the bus's environment instead, and phosh starts helpers that
+        // way. Handing the whole environment to activation keeps the sandbox switches
+        // (and HOME, XDG_RUNTIME_DIR, the graphics variables) on everything the
+        // session spawns, not only on the process we exec.
+        val session = buildString {
+            append("#!/bin/sh\n")
+            append("if command -v dbus-update-activation-environment >/dev/null 2>&1; then\n")
+            append("  dbus-update-activation-environment --all 2>/dev/null\n")
+            append("fi\n")
+            append("exec ").append(command)
             if (plan.args.isNotBlank()) append(" ").append(plan.args)
             append("\n")
         }
@@ -463,8 +505,9 @@ object DesktopLauncher {
             "${Ds.BIN} --name='$name' run sh -c '" +
                 "echo ${base64(launcher)} | base64 -d > /tmp/zygone-desktop.sh && " +
                 "echo ${base64(starter)} | base64 -d > /tmp/zygone-start.sh && " +
-                "chmod 755 /tmp/zygone-desktop.sh /tmp/zygone-start.sh && " +
-                "chown $user /tmp/zygone-desktop.sh /tmp/zygone-start.sh 2>/dev/null; " +
+                "echo ${base64(session)} | base64 -d > /tmp/zygone-session.sh && " +
+                "chmod 755 /tmp/zygone-desktop.sh /tmp/zygone-start.sh /tmp/zygone-session.sh && " +
+                "chown $user /tmp/zygone-desktop.sh /tmp/zygone-start.sh /tmp/zygone-session.sh 2>/dev/null; " +
                 "chmod 1777 /tmp 2>/dev/null; " +
                 "if [ -r /tmp/zygone-start.sh ]; then echo __WROTE__; fi'",
             30_000,
