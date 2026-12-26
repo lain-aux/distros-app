@@ -488,6 +488,16 @@ class LaunchService : Service() {
                     0,
                     "",
                 )
+                // Before anything attaches: the VirGL directory has to be in the
+                // container's settings, and adding it means one restart. This runs
+                // whether or not this launch starts the container itself, because a
+                // container that was already up is exactly the case that used to skip it,
+                // and a restart after zygone attaches would leave its session pointing at
+                // a container that had been replaced.
+                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                    val bindProblem = ensureVirglBind(name)
+                    if (bindProblem != null) return@launch failed(name, LaunchStage.Start, bindProblem)
+                }
                 var startedByZygone = false
                 if (useStart) {
                     if (!takeoverWanted) {
@@ -537,14 +547,6 @@ class LaunchService : Service() {
                             if (nowBound) "${Zy.GUEST} -> /run/zygone"
                             else "still missing from the container's settings after the start",
                         )
-                    }
-                    // Before zygone attaches: the VirGL directory has to be in the
-                    // container's settings, and adding it means one restart. Restarting
-                    // after zygone started would leave its session pointing at a container
-                    // that had been replaced.
-                    if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
-                        val bindProblem = ensureVirglBind(name)
-                        if (bindProblem != null) return@launch failed(name, LaunchStage.Start, bindProblem)
                     }
                     Registry.launch(
                         LaunchState(
@@ -1214,12 +1216,26 @@ class LaunchService : Service() {
      */
     private suspend fun ensureVirglBind(name: String): String? {
         val guestDir = dev.auroxion.distros.data.VirglServer.SHARED_GUEST_DIR
-        if (runCatching { Ds.hasBind(name, guestDir) }.getOrDefault(true)) return null
+        val already = runCatching { Ds.hasBind(name, guestDir) }.getOrDefault(false)
+        if (already) {
+            Journal.record(
+                "VirGL directory for '$name'",
+                0,
+                "already in the container's settings ($guestDir); nothing restarted",
+            )
+            return null
+        }
         if (!runCatching { Ds.isRunning(name) }.getOrDefault(false)) {
             val why = startAndWait(name, binds = emptyList())
             if (why != null) return why
         }
-        Shell.su("${Ds.BIN} --name='$name' run 'mkdir -p $guestDir'", 30_000)
+        val made = Shell.su("${Ds.BIN} --name='$name' run 'mkdir -p $guestDir && test -d $guestDir && echo yes || echo no'", 30_000)
+            .output.contains("yes")
+        if (!made) {
+            val line = "the target directory $guestDir could not be created in the container, so the VirGL socket cannot be bound in"
+            Journal.record("VirGL directory for '$name'", 1, line)
+            return null
+        }
         Journal.record(
             "VirGL directory for '$name'",
             0,
