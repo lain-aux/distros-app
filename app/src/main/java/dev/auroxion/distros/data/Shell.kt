@@ -38,6 +38,19 @@ object Shell {
         result
     }
 
+    /**
+     * Runs one command and always comes back.
+     *
+     * This used to read the child's output with a blocking readText() inside
+     * withTimeoutOrNull(). A coroutine timeout cannot interrupt a blocking read, so a
+     * command whose child kept the pipe open (a daemon started without a redirect, an
+     * su waiting on something) suspended the caller for ever: no timeout, no failure,
+     * and a launch that stopped advancing with no line in the journal to say where.
+     *
+     * So the output is read on its own thread, and the deadline is enforced with
+     * Process.waitFor(timeout): when it passes, the process is killed, which closes
+     * the pipe, and the answer is a timeout with whatever was printed.
+     */
     private suspend fun runShell(command: String, timeoutMs: Long): ShellResult = withContext(Dispatchers.IO) {
         var process: Process? = null
         try {
@@ -45,12 +58,38 @@ object Shell {
                 .redirectErrorStream(true)
                 .start()
             process = p
-            val result = withTimeoutOrNull(timeoutMs) {
-                val out = p.inputStream.bufferedReader().readText()
-                val code = p.waitFor()
-                ShellResult(code, out.trim())
+            val buffer = StringBuilder()
+            val reader = Thread {
+                try {
+                    p.inputStream.bufferedReader().use { r ->
+                        val buf = CharArray(8192)
+                        while (true) {
+                            val n = r.read(buf)
+                            if (n <= 0) break
+                            synchronized(buffer) { buffer.append(buf, 0, n) }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // The process was killed: nothing more will be read.
+                }
             }
-            result ?: ShellResult(-1, "[no answer after ${timeoutMs / 1000}s]", timedOut = true)
+            reader.isDaemon = true
+            reader.start()
+
+            val finished = p.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!finished) {
+                runCatching { p.destroyForcibly() }
+                reader.join(2_000)
+                val out = synchronized(buffer) { buffer.toString() }.trim()
+                return@withContext ShellResult(
+                    -1,
+                    (if (out.isBlank()) "" else out + "\n") + "[no answer after ${timeoutMs / 1000}s]",
+                    timedOut = true,
+                )
+            }
+            reader.join(2_000)
+            val out = synchronized(buffer) { buffer.toString() }.trim()
+            ShellResult(p.exitValue(), out)
         } catch (t: Throwable) {
             ShellResult(-1, t.message ?: t::class.java.simpleName)
         } finally {

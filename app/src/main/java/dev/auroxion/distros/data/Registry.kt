@@ -180,10 +180,34 @@ object Registry {
         installs.value = installs.value + (state.id to merged)
     }
 
+    /** When each launch entered its current stage, so a stall has a number. */
+    private val stageEntered = mutableMapOf<String, Pair<LaunchStage, Long>>()
+
     fun launch(state: LaunchState) {
         val kept = launches.value[state.name]?.completed.orEmpty()
+        val before = launches.value[state.name]
         launches.value = launches.value + (state.name to state.copy(completed = state.completed + kept))
         if (state.finished) saveLastFailure(state)
+        // Every stage is entered and left in the journal, with its duration: a launch
+        // that stops advancing then names the step it stopped in instead of showing
+        // dots for ever.
+        if (before?.stage != state.stage) {
+            stageEntered[state.name]?.let { (stage, at) ->
+                if (stage != state.stage) {
+                    Journal.record(
+                        "step '${stage.label}' left for '${state.name}'",
+                        0,
+                        "after ${System.currentTimeMillis() - at} ms",
+                    )
+                }
+            }
+            stageEntered[state.name] = state.stage to System.currentTimeMillis()
+            Journal.record(
+                "step '${state.stage.label}' entered for '${state.name}'",
+                0,
+                state.detail.take(160),
+            )
+        }
     }
 
     /**
@@ -206,6 +230,12 @@ object Registry {
     fun complete(name: String, stage: LaunchStage) {
         val state = launches.value[name] ?: return
         launches.value = launches.value + (name to state.copy(completed = state.completed + stage))
+        val at = stageEntered[name]?.takeIf { it.first == stage }?.second
+        Journal.record(
+            "step '${stage.label}' done for '$name'",
+            0,
+            if (at == null) "" else "took ${System.currentTimeMillis() - at} ms",
+        )
     }
 
     fun clearInstall(id: String) {
