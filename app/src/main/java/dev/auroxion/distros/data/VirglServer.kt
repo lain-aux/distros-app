@@ -109,27 +109,30 @@ object VirglServer {
      * A real Termux binary already there is left alone: it is not this app's to
      * replace. Returns null when the path is in place, or what went wrong.
      */
-    suspend fun installAtTermuxPath(context: Context): String? {
-        val bin = binaryPath(context)
+    /**
+     * Whether the real Termux package is installed, and nothing more.
+     *
+     * This used to put a symlink to the app's own copy at the Termux path, which made
+     * the app report the server as "in place" for a phone that has no VirGL server at
+     * all: the bundled binary is not the Termux package, and Droidspaces could not use
+     * the link anyway. A missing package is now reported as missing, with the command
+     * that installs it.
+     */
+    suspend fun termuxState(): String? {
         val link = "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
         val r = Shell.su(
-            "mkdir -p '${link.substringBeforeLast('/')}' '$SOCKET_DIR' && chmod 0777 '$SOCKET_DIR' && " +
-                "if [ -e '$link' ] && [ ! -L '$link' ]; then echo __TERMUX_BINARY__; " +
-                "else ln -sfn '$bin' '$link' && echo __LINKED__; fi; " +
-                "if [ -x '$link' ]; then echo __EXEC__; fi",
-            25_000,
-        )
-        val out = r.output
-        if (!out.contains("__EXEC__")) {
-            Journal.record("VirGL server could not be placed at the Termux path", 1, out.take(300))
-            return "The server could not be placed at $link: ${out.take(200)}"
+            "if [ -L '$link' ]; then echo __SYMLINK__; " +
+                "elif [ -x '$link' ]; then echo __REAL__; else echo __ABSENT__; fi",
+            20_000,
+        ).output
+        return when {
+            r.contains("__REAL__") -> null
+            r.contains("__SYMLINK__") ->
+                "Only a link to the app's own copy is at $link, not Termux's package. " +
+                    "VirGL needs the real one: in Termux run `pkg install x11-repo`, then `pkg install virglrenderer-android`."
+            else ->
+                "Termux does not have the VirGL server. In Termux run `pkg install x11-repo`, then `pkg install virglrenderer-android`."
         }
-        if (out.contains("__TERMUX_BINARY__")) {
-            Journal.record("VirGL: a Termux binary is already at the path", 0, "left as it is")
-            return null
-        }
-        Journal.record("VirGL server linked into the Termux path", 0, "$link -> $bin")
-        return null
     }
 
     /** One root shell for the whole answer. */

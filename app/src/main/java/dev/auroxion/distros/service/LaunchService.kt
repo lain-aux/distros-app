@@ -416,24 +416,16 @@ class LaunchService : Service() {
                 // not only when this launch resolved to VirGL: a stored Software
                 // choice must not leave Droidspaces unable to start VirGL at all, and
                 // the note has to show the path was really there before the start.
-                var serverNote = ""
-                val placed = runCatching {
-                    dev.auroxion.distros.data.VirglServer.installAtTermuxPath(applicationContext)
-                }.getOrElse { it.message ?: "it could not be placed" }
-                val inPlace = runCatching {
-                    Shell.su(
-                        "test -x /data/data/com.termux/files/usr/bin/virgl_test_server_android && echo yes || echo no",
-                        15_000,
-                    ).output.contains("yes")
-                }.getOrDefault(false)
-                serverNote = if (inPlace)
-                    "VirGL server binary: in place at the path Droidspaces starts it from" +
-                        (if (placed != null) " ($placed)" else "")
-                else "VirGL server binary: NOT at the path Droidspaces starts it from (${placed ?: "unknown why"})"
+                // VirGL needs Termux's own package. The app no longer links its copy
+                // there and calls it "in place": a phone without the package is told
+                // exactly that, with the command that installs it.
+                val serverNote = runCatching {
+                    dev.auroxion.distros.data.VirglServer.termuxState()
+                }.getOrElse { it.message ?: "the Termux state could not be read" }
                 Journal.record(
                     "virgl server for '$name'",
-                    if (inPlace) 0 else 1,
-                    serverNote,
+                    if (serverNote == null) 0 else 1,
+                    serverNote ?: "Termux's own VirGL package is installed",
                 )
                 Journal.record(
                     "graphics for '$name': asked ${graphics.asked.label}, using ${graphics.resolved.label}",
@@ -632,7 +624,7 @@ class LaunchService : Service() {
                         .getOrDefault(DesktopLauncher.Plan(null, overrideUser, "nothing found"))
                 }
 
-                var desktopNote = listOf(virglNote, serverNote, daemonNote).filter { it.isNotBlank() }.joinToString(" ")
+                var desktopNote = listOf(virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")
 
                 // Counted before the desktop starts: any "showing the guest" after
                 // this is the desktop this launch started, never an older line.

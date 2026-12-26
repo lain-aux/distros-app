@@ -436,6 +436,30 @@ object DesktopLauncher {
             .output.contains("yes")
         if (!shm) Journal.record("desktop start for '$name': /dev/shm is not writable", 1, "some toolkits refuse to start without it")
 
+        // Whether the container has any GPU path at all. GTK4 does not fall back on its
+        // own: with no GL driver a GTK4 app aborts ("lost connection to rendering server
+        // on 8 read -1 22") instead of drawing on the CPU, which is what made apps fail
+        // to launch on a desktop that was otherwise up.
+        val renderNodes = Shell.su(
+            "${Ds.BIN} --name='$name' run 'ls /dev/dri 2>/dev/null | grep -c \"^renderD\"'",
+            20_000,
+        ).output.trim().lines().lastOrNull { it.isNotBlank() }?.trim()?.toIntOrNull() ?: 0
+        val panvk = Shell.su(
+            "${Ds.BIN} --name='$name' run 'test -f /usr/lib/libvulkan_panfrost.so && echo yes || echo no'",
+            20_000,
+        ).output.contains("yes")
+        // Whether the container has any GL library at all. Without one, GTK4 aborts on
+        // its GL renderer instead of falling back, which is what stopped apps launching.
+        val glLibrary = Shell.su(
+            "${Ds.BIN} --name='$name' run 'ls /usr/lib/libGL.so* /usr/lib/libgallium* 2>/dev/null | head -n 1'",
+            20_000,
+        ).output.trim().isNotEmpty()
+        // The two branches are separate on purpose: a VirGL launch gets the server and
+        // its environment, and only a launch that is not VirGL gets the software GTK
+        // renderer. Mixing them would hand the session virpipe and cairo at once.
+        val virglLaunch = graphics?.resolved == Graphics.Mode.VirGL
+        val softwareGtk = !virglLaunch && !glLibrary
+
         val hasDbus = Shell.su("${Ds.BIN} --name='$name' run 'test -x /usr/bin/dbus-run-session'", 20_000).ok
         val xwayland = plan.label == "XFCE" &&
             Shell.su("${Ds.BIN} --name='$name' run 'test -x /usr/bin/Xwayland'", 20_000).ok
@@ -457,6 +481,15 @@ object DesktopLauncher {
             append("export HOME=").append(home).append("\n")
             append("export XDG_RUNTIME_DIR=").append(runtime).append("\n")
             append("[ -n \"\$WAYLAND_DISPLAY\" ] || export WAYLAND_DISPLAY=/run/zygone/wayland-0\n")
+            // The session type, always: it is a Wayland session, and GTK reads it to pick
+            // its backend. Empty was being reported as "Unsupported or missing session
+            // type ''".
+            append("export XDG_SESSION_TYPE=wayland\n")
+            if (softwareGtk) {
+                // No GL library in the container and this is not a VirGL launch: give GTK
+                // the CPU renderer rather than let every GTK4 app abort trying GL.
+                append("export GSK_RENDERER=cairo\n")
+            }
             graphics?.env?.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
             // The two sandboxes the image's own launcher turns off when bwrap cannot
             // work, and only then. Both are real security layers: image decoding and
