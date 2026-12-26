@@ -726,6 +726,14 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
         dev.auroxion.distros.service.LaunchService.start(getApplication(), name, replaceDesktop, origin, from)
     }
 
+    /** He picked one of several desktops a container has; that pick is remembered. */
+    fun chooseDesktop(name: String, desktopId: String) {
+        val replace = SafePrefs.bool(prefs, "replace_desktop", false)
+        dev.auroxion.distros.service.LaunchService.startWithDesktop(
+            getApplication(), name, desktopId, replace, "the desktop picker",
+        )
+    }
+
     /** Tile, shortcut or the distro's button: show a running desktop, launch only if none runs. */
     fun openDistro(name: String, replaceDesktop: Boolean, origin: String = "app") {
         dev.auroxion.distros.service.LaunchService.open(getApplication(), name, replaceDesktop, origin)

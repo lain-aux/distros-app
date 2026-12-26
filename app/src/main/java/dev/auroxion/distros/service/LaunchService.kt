@@ -649,16 +649,47 @@ class LaunchService : Service() {
                 val overrideCommand = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_cmd_$name")
                 val overrideUser = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_user_$name") ?: "root"
                 val units = runCatching { DesktopLauncher.units(name) }.getOrDefault(emptyList())
+                // Which desktop: what he typed, else the one he picked last time, else
+                // the only one found, else a question. The app starts the desktop
+                // itself, so an image's wrapper is never the path.
+                val wantedDesktop = intent.getStringExtra(EXTRA_DESKTOP)
+                val storedDesktop = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_id_$name")
+                val found = if (overrideCommand == null && units.isEmpty()) {
+                    runCatching { DesktopLauncher.detect(name) }.getOrDefault(emptyList())
+                } else emptyList()
+                if (wantedDesktop != null) prefs.edit().putString("desktop_id_$name", wantedDesktop).apply()
+                val picked = when {
+                    wantedDesktop != null -> found.firstOrNull { it.id == wantedDesktop }
+                    storedDesktop != null -> found.firstOrNull { it.id == storedDesktop }
+                    found.size == 1 -> found.first()
+                    else -> null
+                }
+                if (overrideCommand == null && units.isEmpty() && picked == null && found.size > 1) {
+                    Journal.record(
+                        "desktop for '$name': ${found.size} found, waiting for a choice",
+                        0,
+                        found.joinToString(", ") { "${it.label} (${it.plan.command})" },
+                    )
+                    Registry.launch(
+                        LaunchState(
+                            name,
+                            LaunchStage.Desktop,
+                            "More than one desktop is installed: pick the one to start",
+                            choices = found.map { dev.auroxion.distros.data.DesktopChoice(it.id, it.label) },
+                            finished = true,
+                        )
+                    )
+                    return@launch
+                }
                 // No image script starts the desktop any more: the compositor is
-                // exec'd by the app, with its own flags, so the environment below is
-                // the one that reaches it.
+                // exec'd by the app, with its own flags and its own environment.
                 val plan = when {
                     // A command he set on the distro's screen wins over everything.
                     overrideCommand != null -> DesktopLauncher.Plan(overrideCommand, overrideUser, "your setting")
                     // A zygone unit in the image is zygone's own documented path.
                     units.isNotEmpty() -> DesktopLauncher.Plan(null, overrideUser, "the image's zygone unit")
-                    else -> runCatching { DesktopLauncher.discover(name) }
-                        .getOrDefault(DesktopLauncher.Plan(null, overrideUser, "nothing found"))
+                    picked != null -> picked.plan
+                    else -> DesktopLauncher.Plan(null, overrideUser, "nothing found")
                 }
 
                 // A command set on the distro's screen is used exactly as written, so
@@ -1443,7 +1474,20 @@ class LaunchService : Service() {
         }
 
         /** Where a launch was asked for, so the journal's first line names both. */
+        const val EXTRA_DESKTOP = "desktop_id"
         const val EXTRA_ORIGIN = "origin"
+
+        /** A launch with the desktop he picked, when a container has more than one. */
+        fun startWithDesktop(context: Context, name: String, desktopId: String, replaceDesktop: Boolean, origin: String = "app") {
+            val intent = Intent(context, LaunchService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_NAME, name)
+                putExtra(EXTRA_REPLACE_DESKTOP, replaceDesktop)
+                putExtra(EXTRA_DESKTOP, desktopId)
+                putExtra(EXTRA_ORIGIN, origin)
+            }
+            context.startForegroundService(intent)
+        }
 
         fun start(context: Context, name: String, replaceDesktop: Boolean, origin: String = "app", from: String = "the launch request") {
             val intent = Intent(context, LaunchService::class.java).apply {

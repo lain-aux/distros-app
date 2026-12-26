@@ -29,24 +29,42 @@ object DesktopLauncher {
         val label: String = "",
         /** The compositor's own arguments, composed by the app. */
         val args: String = "",
+        /** What this desktop needs in its environment, set by the app: an image's
+         * own wrapper used to be what set these, and the app no longer calls one. */
+        val env: Map<String, String> = emptyMap(),
     )
 
-    /** The desktops zygone ships units for, in its own order, then the rest. */
-    private data class Recipe(val path: String, val label: String, val dbus: Boolean)
+    /** One desktop the app can start by itself: its real binary, its own arguments,
+     * and what it needs in its environment. Nothing here is an image's wrapper. */
+    private data class Recipe(
+        val id: String,
+        val path: String,
+        val label: String,
+        val dbus: Boolean,
+        val args: String = "",
+        val env: Map<String, String> = emptyMap(),
+    )
 
     private val RECIPES = listOf(
-        Recipe("/usr/bin/startplasma-wayland", "Plasma", true),
-        Recipe("/usr/bin/startplasmamobile", "Plasma Mobile", true),
-        Recipe("/usr/bin/startxfce4", "XFCE", false),
-        Recipe("/usr/bin/phosh-session", "Phosh", true),
-        Recipe("/usr/bin/sway", "sway", false),
-        Recipe("/usr/bin/labwc", "labwc", false),
-        Recipe("/usr/bin/weston", "Weston", false),
-        Recipe("/usr/bin/cage", "cage", false),
-        // ztOS's ztMETRO shell, the first desktop here that is neither Phosh nor one
-        // of zygone's own units. Its image installs it in /usr/local/bin.
-        Recipe("/usr/local/bin/ztmetro", "ztMETRO", false),
+        // Plasma Mobile and Plasma are Qt: the platform has to be said, because the
+        // image's own wrapper is no longer what sets it.
+        Recipe("plasma-mobile", "/usr/bin/startplasmamobile", "Plasma Mobile", true,
+            env = mapOf("QT_QPA_PLATFORM" to "wayland")),
+        Recipe("plasma", "/usr/bin/startplasma-wayland", "Plasma", true,
+            env = mapOf("QT_QPA_PLATFORM" to "wayland")),
+        Recipe("xfce", "/usr/bin/startxfce4", "XFCE", false),
+        Recipe("phosh", "/usr/bin/phosh-session", "Phosh", true),
+        Recipe("sway", "/usr/bin/sway", "sway", false),
+        Recipe("labwc", "/usr/bin/labwc", "labwc", false),
+        Recipe("cage", "/usr/bin/cage", "cage", false),
+        Recipe("weston", "/usr/bin/weston", "Weston", false),
+        // ztOS's ztMETRO shell. Its image installs it in /usr/local/bin, and it is
+        // started directly: the image's /usr/local/bin/desktop wrapper is not used.
+        Recipe("ztmetro", "/usr/local/bin/ztmetro", "ztMETRO", false),
     )
+
+    /** One desktop found in a container, ready to start. */
+    data class Found(val id: String, val label: String, val plan: Plan)
 
     /** Where a session binary may live. Images put their own in /usr/local/bin, which
      * is not always on the PATH of a non-login run, so each recipe is looked for in
@@ -54,14 +72,14 @@ object DesktopLauncher {
     private val BIN_DIRS = listOf("/usr/local/bin", "/usr/bin", "/bin")
 
     /** Scripts an image ships for itself, tried after the desktops above. */
-    private val SCRIPTS = listOf(
-        "/usr/local/bin/desktop",
-        "/usr/bin/desktop",
-        "/usr/local/bin/start-desktop",
-        "/usr/local/bin/start-desktop.sh",
-        "/usr/local/bin/desktop.sh",
-        "/usr/bin/start-desktop",
-    )
+    /**
+     * Nothing. A script the image ships is not a desktop the app can start: it sets
+     * up its own environment, runs its own compositor and cannot be told which one,
+     * so the app starts the desktop itself instead. Kept as an empty list so the
+     * "looked for" message still reads as a list of paths and nothing pretends a
+     * wrapper is a desktop.
+     */
+    private val SCRIPTS = emptyList<String>()
 
     suspend fun units(name: String): List<String> =
         Shell.su("${Ds.BIN} --name='$name' run 'ls /etc/systemd/system/zygone-* 2>/dev/null'", 25_000)
@@ -85,8 +103,7 @@ object DesktopLauncher {
     /** Everything the probe looks for, in the order it looks, for the message
      * that says a container has no desktop at all. */
     val LOOKED_FOR: List<String> =
-        listOf("/usr/local/bin/phoc", "/usr/bin/phoc") +
-            RECIPES.map { it.path } + SCRIPTS
+        listOf("/usr/local/bin/phoc", "/usr/bin/phoc") + RECIPES.map { it.path }
 
     /**
      * Finds the desktop this container actually has, in the order that matters:
@@ -95,6 +112,73 @@ object DesktopLauncher {
      * comes from the container's own account list, so it is the same account the
      * picker shows, and root is as valid a choice as any other.
      */
+    /**
+     * Every desktop this container has, not just the first. One is started as it is;
+     * more than one is a question for the person, because starting the wrong one
+     * looks like a failure and costs a whole launch.
+     */
+    suspend fun detect(name: String): List<Found> {
+        val user = runCatching { DesktopAccountProbe.read(name).suggested }.getOrNull()
+            ?: if (Shell.su("${Ds.BIN} --name='$name' run 'id -u aux >/dev/null 2>&1'", 20_000).ok) "aux" else "root"
+        val found = mutableListOf<Found>()
+
+        // Phosh: the compositor itself, with the flags its own session uses. phoc is
+        // the desktop here, not a wrapper around it.
+        val phoc = Shell.su(
+            "${Ds.BIN} --name='$name' run 'test -x /usr/bin/phoc && test -f /usr/share/phosh/phoc.ini && " +
+                "command -v start-phosh >/dev/null 2>&1 && echo yes'",
+            20_000,
+        ).output.contains("yes")
+        if (phoc) {
+            found += Found(
+                "phosh",
+                "Phosh",
+                Plan(
+                    command = "/usr/bin/phoc",
+                    user = user,
+                    foundBy = "the image's Phosh, phoc with its own ini",
+                    label = "Phosh",
+                    args = "-S --no-xwayland -C /usr/share/phosh/phoc.ini -E start-phosh",
+                    env = mapOf("XDG_CURRENT_DESKTOP" to "Phosh:GNOME"),
+                ),
+            )
+        }
+
+        for (recipe in RECIPES) {
+            if (found.any { it.id == recipe.id }) continue
+            val base = recipe.path.substringAfterLast('/')
+            val onPath = Shell.su(
+                "${Ds.BIN} --name='$name' run 'command -v $base 2>/dev/null'",
+                20_000,
+            ).output.lines().map { it.trim() }.firstOrNull { it.startsWith("/") }
+            var path: String? = onPath
+            if (path == null) {
+                for (dir in BIN_DIRS) {
+                    val candidate = "$dir/$base"
+                    if (Shell.su("${Ds.BIN} --name='$name' run 'test -x $candidate'", 20_000).ok) {
+                        path = candidate
+                        break
+                    }
+                }
+            }
+            if (path != null) {
+                found += Found(
+                    recipe.id,
+                    recipe.label,
+                    Plan(
+                        command = path,
+                        user = user,
+                        foundBy = "the image's ${recipe.label}, $path",
+                        label = recipe.label,
+                        args = recipe.args,
+                        env = recipe.env,
+                    ),
+                )
+            }
+        }
+        return found
+    }
+
     suspend fun discover(name: String): Plan {
         // The account the picker would offer: a real account whose home holds files,
         // else the lowest uid, else root. Root is a first-class desktop user here; the
@@ -632,6 +716,9 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
                 // the CPU renderer rather than let every GTK4 app abort trying GL.
                 append("export GSK_RENDERER=cairo\n")
             }
+            // What this desktop needs, set by the app rather than by an image's
+            // wrapper: the app starts the compositor itself now.
+            plan.env.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
             graphics?.env?.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
             // The two sandboxes the image's own launcher turns off when bwrap cannot
             // work, and only then. Both are real security layers: image decoding and

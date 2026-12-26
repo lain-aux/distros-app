@@ -395,6 +395,24 @@ fun DetailScreen(env: NavEnv, name: String) {
                     // state, and the stage itself is in the logs sheet and in the
                     // stage list when "Show launch details" is on.
 
+                    // More than one desktop in the container: the app does not pick
+                    // for him. One tap starts the one he wants, and the pick is
+                    // remembered for the next launch.
+                    launch?.choices?.takeIf { it.isNotEmpty() }?.let { choices ->
+                        Spacer(Modifier.height(12.dp))
+                        StateCard(
+                            title = "Which desktop?",
+                            body = "$name has more than one desktop installed. Pick the one to start; the app remembers it.",
+                            onDismiss = { Registry.clearLaunch(name) },
+                        )
+                        choices.forEach { choice ->
+                            TextButton(
+                                onClick = { vm.chooseDesktop(name, choice.id) },
+                                shape = RoundedCornerShape(50),
+                            ) { Text("Start ${choice.label}") }
+                        }
+                    }
+
                     // A failure is never hidden, whatever the detail setting says:
                     // it lands here, with Retry and the way to the logs beside it.
                     launch?.failure?.takeIf { it.isNotBlank() }?.let { reason ->

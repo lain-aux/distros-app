@@ -34,6 +34,9 @@ enum class LaunchStage(val label: String) {
     Show("Show the desktop"),
 }
 
+/** One desktop a container has, offered when there is more than one. */
+data class DesktopChoice(val id: String, val label: String)
+
 data class LaunchState(
     val name: String,
     val stage: LaunchStage,
@@ -47,6 +50,9 @@ data class LaunchState(
     /** The stages whose own work actually ran and succeeded. A stage that is not
      * in here is never ticked, whatever stage the launch has moved on to. */
     val completed: Set<LaunchStage> = emptySet(),
+    /** Desktops this container has, when there is more than one and the app will not
+     * pick for him. Not a failure: the launch waits for one tap. */
+    val choices: List<DesktopChoice> = emptyList(),
     /** When this launch was recorded. A launch with no end is bounded by it. */
     val startedAt: Long = System.currentTimeMillis(),
 )
