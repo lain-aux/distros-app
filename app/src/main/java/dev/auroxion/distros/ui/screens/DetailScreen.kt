@@ -341,7 +341,7 @@ fun DetailScreen(env: NavEnv, name: String) {
                                             // nothing until he says yes.
                                             val other = vm.otherRunning(name)
                                             if (other != null) confirmStops = other
-                                            else vm.launchContainer(name, replaceOverride ?: settings.replaceDesktopByDefault, "distro screen, $name")
+                                            else vm.requestLaunch(name, replaceOverride ?: settings.replaceDesktopByDefault, "distro screen, $name")
                                         }
                                     },
                                     enabled = decision.enabled,
@@ -445,7 +445,7 @@ fun DetailScreen(env: NavEnv, name: String) {
             // Remembered: a fresh lambda on every recomposition defeats skipping
             // in the row that receives it.
             val onStartAgain = remember(name) {
-                { vm.launchContainer(name, replaceOverride ?: settings.replaceDesktopByDefault, "start it again, $name") }
+                { vm.requestLaunch(name, replaceOverride ?: settings.replaceDesktopByDefault, "start it again, $name") }
             }
             val onDesktop = remember { { optionsOpen = true } }
             val onLogs = remember { { showLog = true } }
@@ -543,7 +543,7 @@ fun DetailScreen(env: NavEnv, name: String) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmStops = null
-                    vm.launchContainer(name, replaceOverride ?: settings.replaceDesktopByDefault, "distro screen, $name")
+                    vm.requestLaunch(name, replaceOverride ?: settings.replaceDesktopByDefault, "distro screen, $name")
                 }) { Text("Start $name") }
             },
             dismissButton = { TextButton(onClick = { confirmStops = null }) { Text("Cancel") } },
@@ -999,6 +999,21 @@ fun DetailScreen(env: NavEnv, name: String) {
                 onReset = { vm.resetLook(name) },
             )
         }
+    }
+
+    val zygoneWarning by vm.zygoneWarning.collectAsState()
+    zygoneWarning?.let { warning ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissPendingLaunch() },
+            title = { Text("zygone is already running") },
+            text = { Text(warning.text) },
+            confirmButton = {
+                TextButton(onClick = { vm.confirmPendingLaunch() }) { Text("Start anyway") }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissPendingLaunch() }) { Text("Leave it") }
+            },
+        )
     }
 
     if (confirmUninstall) {

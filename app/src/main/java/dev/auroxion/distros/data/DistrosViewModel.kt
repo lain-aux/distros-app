@@ -661,6 +661,60 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** A launch that would stop a daemon other containers may be using, waiting for
+     * an answer. Nothing has started while this is set. */
+    data class ZygoneWarning(val name: String, val text: String)
+
+    private val _zygoneWarning = MutableStateFlow<ZygoneWarning?>(null)
+    val zygoneWarning: StateFlow<ZygoneWarning?> = _zygoneWarning
+    private var pendingLaunch: Triple<String, Boolean, String>? = null
+
+    /**
+     * Asks before a launch that would take zygone away from whatever is using it.
+     *
+     * zygone serves one guest at a time, and a launch stops its daemon and starts a
+     * new session. That can close a desktop another container is using right now, so
+     * the answer is asked for, with the containers the app can see named, rather than
+     * taken.
+     */
+    fun requestLaunch(name: String, replaceDesktop: Boolean, origin: String = "app") {
+        viewModelScope.launch {
+            val status = runCatching { Zy.status() }.getOrNull()
+            if (status?.daemonRunning != true) {
+                launchContainer(name, replaceDesktop, origin)
+                return@launch
+            }
+            val others = _containers.value.filter { it.running && it.name != name }.map { it.name }
+            pendingLaunch = Triple(name, replaceDesktop, origin)
+            _zygoneWarning.value = ZygoneWarning(
+                name = name,
+                text = buildString {
+                    append("zygone is already running.")
+                    if (others.isEmpty()) {
+                        append(" No other container is running right now, but a session started from the terminal could still be using it.")
+                    } else {
+                        append(" These containers are running: ").append(others.joinToString(", ")).append(".")
+                        append(" A session another one is using can be closed by this.")
+                    }
+                    append("\n\nStarting ").append(name)
+                    append(" stops that daemon and starts a new session. Android stays up; the desktop that was on screen goes away.")
+                },
+            )
+        }
+    }
+
+    fun confirmPendingLaunch() {
+        val pending = pendingLaunch ?: return
+        pendingLaunch = null
+        _zygoneWarning.value = null
+        launchContainer(pending.first, pending.second, pending.third)
+    }
+
+    fun dismissPendingLaunch() {
+        pendingLaunch = null
+        _zygoneWarning.value = null
+    }
+
     fun launchContainer(name: String, replaceDesktop: Boolean, origin: String = "app") {
         // Which answer this launch used, so the log says it rather than the reader
         // having to work it out from two places.
