@@ -205,7 +205,7 @@ fun SettingsScreen(env: NavEnv) {
                     )
                     Text(
                         when {
-                            !zygone.installed -> "This app installs zygone itself: the same program its release zip carries, at /data/local/zygone/bin/zygone."
+                            !zygone.installed -> "This app installs zygone itself, out of its own assets, at /data/local/zygone/bin/zygone."
                             zygone.daemonRunning -> "The daemon is answering."
                             else -> "The daemon is not answering."
                         },
@@ -224,24 +224,35 @@ fun SettingsScreen(env: NavEnv) {
                         Spacer(Modifier.height(12.dp))
                     }
 
+                    zygone.sha256?.takeIf { it.isNotBlank() }?.let { hash ->
+                        Text(
+                            "sha256 $hash",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    Text(
+                        "Install replaces the program at /data/local/zygone/bin/zygone with the one this app carries, " +
+                            "even when one is already there. Nothing else ever replaces it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (!zygone.installed) {
                             Button(onClick = { vm.installZygone() }, shape = RoundedCornerShape(50), enabled = !zygone.busy) {
                                 Text("Install zygone")
                             }
                         } else {
+                            // No update action: the app carries the build that works on
+                            // this phone, and this only reports what is in place.
                             Button(
-                                onClick = { vm.updateZygone() },
+                                onClick = { vm.checkZygoneNow() },
                                 shape = RoundedCornerShape(50),
                                 enabled = !zygone.busy,
                             ) {
-                                Text(
-                                    when {
-                                        zygone.latest == null -> "Check and update"
-                                        zygone.latest?.version != zygone.version -> "Update to ${zygone.latest?.tag}"
-                                        else -> "Up to date"
-                                    }
-                                )
+                                Text("Check what is installed")
                             }
                             FilledTonalButton(
                                 onClick = { vm.startZygoneDaemon() },
@@ -257,15 +268,16 @@ fun SettingsScreen(env: NavEnv) {
                 Column(Modifier.weight(1f)) {
                     Text("Keep zygone up to date", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "Off by default. When on, the app checks the current release at most once a day and on boot, verifies its checksum, replaces the binary, restarts the daemon and shows the new version. No reboot, no module.",
+                        "Off, and not available: the app carries its own zygone, and nothing replaces the program at /data/local/zygone/bin/zygone. Put a different one there by hand and the app reports it rather than overwriting it.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Spacer(Modifier.width(12.dp))
                 Switch(
-                    checked = zygone.autoUpdate,
+                    checked = false,
                     onCheckedChange = { vm.setZygoneAutoUpdate(it) },
+                    enabled = false,
                 )
             }
 
@@ -357,9 +369,13 @@ fun SettingsScreen(env: NavEnv) {
 
             StateCard(
                 title = "About the zygone code",
-                body = "This app carries zygone's own source at commit 72b97bc38142 (release v1.4.0), " +
-                    "kept unmodified under third_party/zygone with its GPL-3.0 licence. " +
-                    "Source: github.com/ravindu644/zygone/tree/72b97bc38142c4e69c3817e482a6b8a58e65bffa",
+                // GPL-3.0: this app ships a modified zygone, so the offer of source is
+                // part of shipping it, not a courtesy.
+                body = "The zygone this app installs is a modified build, GPL-3.0. " +
+                    "Source: github.com/lain-aux/zygone, tag v1.4.0-distros " +
+                    "(upstream: github.com/ravindu644/zygone). " +
+                    "The change: a phone whose GPU is /dev/mali0 has no DRM node, and zygone now offers " +
+                    "linux-dmabuf there anyway, because it reads guest buffers with the CPU.",
             )
 
             Text(
