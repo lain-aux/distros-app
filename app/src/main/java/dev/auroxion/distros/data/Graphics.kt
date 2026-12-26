@@ -322,6 +322,8 @@ object Graphics {
         // driver, and MESA_LOADER_DRIVER_OVERRIDE is what EGL's driver selection reads,
         // which is the one wlroots uses. Without the second, wlroots quietly falls back
         // to pixman and the compositor asserts on a non-GLES2 renderer.
+        // The driver variables only. wlroots' own renderer selection is not set here:
+        // it belongs to the software mode, and only for desktops that use wlroots.
         Mode.VirGL -> listOf(
             "GALLIUM_DRIVER" to "virpipe",
             "MESA_LOADER_DRIVER_OVERRIDE" to "virpipe",

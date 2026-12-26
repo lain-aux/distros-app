@@ -669,19 +669,25 @@ class LaunchService : Service() {
                     }
                 }
 
-                // VirGL, and the probe could not make a GLES2 context: force wlroots'
-                // own GLES2 renderer for this one launch so it fails with the real EGL
-                // error instead of quietly choosing pixman. Never on the normal path:
-                // forcing it would break an image that legitimately draws in software.
-                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL &&
-                    dev.auroxion.distros.data.VirglServer.lastProbeOk == false &&
-                    plan.command != null
+                // Software mode, and only for a wlroots renderer: wlroots 0.20 refuses
+                // a GLES2 renderer without a DRM fd ("no DRM FD available" in
+                // render/wlr_renderer.c), and this phone exposes Mali only as /dev/mali0,
+                // which is not a DRM device. WLR_RENDERER_FORCE_SOFTWARE is the one path
+                // that needs no DRM node: wlroots then picks mesa's software EGL device
+                // and makes a GLES2 renderer through it, which is what gets a wlroots
+                // desktop on screen here at all. Desktops that are not wlroots do not get
+                // these: the variables mean nothing to them.
+                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.Software &&
+                    plan.wlroots && plan.command != null
                 ) {
-                    plan = plan.copy(env = plan.env + ("WLR_RENDERER" to "gles2"))
+                    plan = plan.copy(
+                        env = plan.env + ("WLR_RENDERER" to "gles2") + ("WLR_RENDERER_FORCE_SOFTWARE" to "1"),
+                    )
                     Journal.record(
-                        "WLR_RENDERER=gles2 for '$name'",
+                        "wlroots software renderer for '$name'",
                         0,
-                        "no GLES2 context could be made in the container, so wlroots is told to use gles2 and fail loudly rather than fall back to pixman",
+                        "WLR_RENDERER=gles2 and WLR_RENDERER_FORCE_SOFTWARE=1, so wlroots makes a GLES2 renderer " +
+                            "on mesa's software device instead of failing on the missing DRM node",
                     )
                 }
 
@@ -1008,6 +1014,7 @@ class LaunchService : Service() {
                     }
                 }
 
+                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) journalRenderer(name)
                 Registry.complete(name, LaunchStage.Show)
                 Registry.launch(
                     LaunchState(
@@ -1186,6 +1193,30 @@ class LaunchService : Service() {
             else -> DesktopLauncher.Plan(null, overrideUser, "nothing found")
         }
         return DesktopPick(plan, override = overrideCommand)
+    }
+
+    /**
+     * Which renderer actually came up, from the desktop's own log. This is the one
+     * fact that decides whether virpipe rode wlroots' software EGL device (GPU over
+     * the socket, no DRM node) or mesa fell back to llvmpipe (CPU).
+     */
+    private suspend fun journalRenderer(name: String) {
+        val log = runCatching { DesktopLauncher.logTail(name, 60) }.getOrDefault("")
+        if (log.isBlank()) return
+        val hits = log.lines().filter { line ->
+            val l = line.lowercase()
+            l.contains("virgl") || l.contains("virpipe") || l.contains("llvmpipe") ||
+                l.contains("swrast") || l.contains("renderer") || l.contains("egl")
+        }.take(6)
+        if (hits.isEmpty()) return
+        val gpu = hits.any { it.lowercase().contains("virgl") || it.lowercase().contains("virpipe") }
+        Journal.record(
+            "renderer for '$name'",
+            0,
+            (if (gpu) "the desktop's log names virpipe/virgl: the GPU answered through the software EGL device"
+            else "the desktop's log names no virpipe/virgl line: mesa most likely answered with llvmpipe (CPU)") +
+                "\n" + hits.joinToString("\n").take(600),
+        )
     }
 
     private suspend fun journalGraphics(

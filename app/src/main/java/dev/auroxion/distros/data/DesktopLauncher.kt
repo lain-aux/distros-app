@@ -32,6 +32,9 @@ object DesktopLauncher {
         /** What this desktop needs in its environment, set by the app: an image's
          * own wrapper used to be what set these, and the app no longer calls one. */
         val env: Map<String, String> = emptyMap(),
+        /** Whether this desktop's renderer is wlroots, which is what decides if
+         * WLR_RENDERER and WLR_RENDERER_FORCE_SOFTWARE mean anything to it. */
+        val wlroots: Boolean = false,
     )
 
     /** One desktop the app can start by itself: its real binary, its own arguments,
@@ -43,6 +46,7 @@ object DesktopLauncher {
         val dbus: Boolean,
         val args: String = "",
         val env: Map<String, String> = emptyMap(),
+        val wlroots: Boolean = false,
     )
 
     private val RECIPES = listOf(
@@ -53,10 +57,10 @@ object DesktopLauncher {
         Recipe("plasma", "/usr/bin/startplasma-wayland", "Plasma", true,
             env = mapOf("QT_QPA_PLATFORM" to "wayland")),
         Recipe("xfce", "/usr/bin/startxfce4", "XFCE", false),
-        Recipe("phosh", "/usr/bin/phosh-session", "Phosh", true),
-        Recipe("sway", "/usr/bin/sway", "sway", false),
-        Recipe("labwc", "/usr/bin/labwc", "labwc", false),
-        Recipe("cage", "/usr/bin/cage", "cage", false),
+        Recipe("phosh", "/usr/bin/phosh-session", "Phosh", true, wlroots = true),
+        Recipe("sway", "/usr/bin/sway", "sway", false, wlroots = true),
+        Recipe("labwc", "/usr/bin/labwc", "labwc", false, wlroots = true),
+        Recipe("cage", "/usr/bin/cage", "cage", false, wlroots = true),
         Recipe("weston", "/usr/bin/weston", "Weston", false),
         // ztOS's ztMETRO shell. Its image installs it in /usr/local/bin, and it is
         // started directly: the image's /usr/local/bin/desktop wrapper is not used.
@@ -65,7 +69,7 @@ object DesktopLauncher {
         // what it is here, a Wayland client of zygone's socket, and the image's own
         // wrapper used to set this.
         Recipe("ztmetro", "/usr/local/bin/ztmetro", "ztMETRO", false,
-            env = mapOf("ZTMETRO_NESTED" to "1")),
+            env = mapOf("ZTMETRO_NESTED" to "1"), wlroots = true),
     )
 
     /** One desktop found in a container, ready to start. */
@@ -145,6 +149,7 @@ object DesktopLauncher {
                     label = "Phosh",
                     args = "-S --no-xwayland -C /usr/share/phosh/phoc.ini -E start-phosh",
                     env = mapOf("XDG_CURRENT_DESKTOP" to "Phosh:GNOME"),
+                    wlroots = true,
                 ),
             )
         }
@@ -177,6 +182,7 @@ object DesktopLauncher {
                         label = recipe.label,
                         args = recipe.args,
                         env = recipe.env,
+                        wlroots = recipe.wlroots,
                     ),
                 )
             }
