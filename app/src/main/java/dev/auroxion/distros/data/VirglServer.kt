@@ -10,10 +10,13 @@ import java.io.File
  * 3D Acceleration" on, and bridges the socket it listens on into the container.
  * This app carries the same server so Termux is not a prerequisite:
  *
- *   - the binary is virglrenderer's own `virgl_test_server` (Termux's
- *     virglrenderer-bin 1.3.0, arm64), shipped as libvirglserver.so so Android
- *     extracts it into the app's native library directory, where a file may be
- *     executed (a file in the app's data directory may not);
+ *   - the binary is virglrenderer's own `virgl_test_server`, built here from
+ *     virglrenderer 1.3.0 with the NDK against Android's own EGL and GLES, and
+ *     shipped as libvirglserver.so so Android extracts it into the app's native
+ *     library directory, where a file may be executed (a file in the app's data
+ *     directory may not). It is not Termux's build: that one carries
+ *     /data/data/com.termux/files/usr/lib in its own dlopen paths, so it dies on
+ *     a phone without Termux;
  *   - it links `libvirglrenderer.so` by name with RUNPATH `$ORIGIN`, so that
  *     library is shipped beside it and found there;
  *   - the socket path Droidspaces bridges from is a compile-time constant of its

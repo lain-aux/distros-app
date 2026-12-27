@@ -410,6 +410,18 @@ fun SettingsScreen(env: NavEnv) {
                     "linux-dmabuf there anyway, because it reads guest buffers with the CPU.",
             )
 
+            StateCard(
+                title = "About the VirGL server",
+                // MIT: attribution and the source pointer both, and this build is ours,
+                // not Termux's, which is the point of it.
+                body = "The VirGL server this app carries is virglrenderer 1.3.0, MIT, built here " +
+                    "for Android. Source: github.com/lain-aux/virglrenderer, tag v1.3.0-distros " +
+                    "(upstream: gitlab.freedesktop.org/virgl/virglrenderer). " +
+                    "The change: no distribution prefix in the binary and no ANGLE branch to one, so EGL " +
+                    "and GLES come from Android's own libraries. Server sha256 " +
+                    "62475e01bb4aba1f1ab5d5d84e61915e47d62fbdb742ff4a149ead3c84ef1d48.",
+            )
+
             Text(
                 "This phone reports ${preflight.deviceArch.ifBlank { "unknown" }}.",
                 style = MaterialTheme.typography.bodySmall,
