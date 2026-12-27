@@ -1,0 +1,93 @@
+/* Copyright (C) 2026 ravindu644 <droidcasts@protonmail.com>
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef ZG_SERVER_H
+#define ZG_SERVER_H
+
+#include "panel.h"
+
+struct server;
+
+/* One line for the log: logcat's tag zygone on a phone, stderr in the tests.
+ * The program that runs the server provides it. Every time the server gives
+ * up a faster way, it says why here, once each time the reason changes. */
+void server_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+struct server_events {
+  /* A client has something to show. Call server_show() when the panel is ours.
+   */
+  void (*picture)(void *data);
+  /* A client draws with the GPU. Answer with server_add_gpu() if its driver
+   * puts no fences on buffers. May be NULL. */
+  void (*gpu_user)(void *data, int pid);
+  /* The guest is in use: a frame reached the panel, or a finger touched it.
+   * Often, every frame. May be NULL. */
+  void (*active)(void *data, bool touch);
+  /* The guest asked for a setting through its control pipe, or the menu did.
+   * kind is CONTROL_MOUSE, CONTROL_TOUCHPAD, CONTROL_TURN or CONTROL_ZOOM, and
+   * value is in its range already. May be NULL. */
+  void (*setting)(void *data, int kind, int value);
+  /* "Back to Android" in the menu. May be NULL. */
+  void (*leave)(void *data);
+  void *data;
+  /* How long the panel stays ours with no window. Desktops restart parts of
+   * themselves. */
+  int empty_ms;
+};
+
+/* Serves the listening socket until the last picture is gone, then returns.
+ * listen_fd -1: there is no socket, and clients come by server_add_client(). */
+struct server *server_create(int listen_fd, struct panel *panel,
+                             const struct server_events *events);
+/* A connected client, which whoever accepted it let in. Takes the fd, and
+ * closes it if it cannot be served. */
+bool server_add_client(struct server *server, int fd);
+void server_watch(struct server *server, int fd,
+                  void (*readable)(int fd, void *data), void *data);
+/* Reads lines such as "rotate 90" from fd, the guest's control pipe, and hands
+ * each one that is a setting to events.setting. fd stays open while it runs.
+ */
+void server_settings(struct server *server, int fd);
+void server_show(struct server *server);
+/* Android's UI shows again while the guest stays connected: no frame is asked
+ * for, and no touchscreen, keyboard or mouse is read. server_show() and a new
+ * touchscreen bring it back. */
+void server_hide(struct server *server);
+/* A tap of the phone's Volume Up or Down for the window with the keyboard: its
+ * desktop sets its own volume, and shows it. */
+void server_volume(struct server *server, bool up);
+/* The panel's brightness in percent, 10 to 100, as the menu shows it. */
+void server_brightness(struct server *server, int percent);
+/* The panel's size or turn changed: windows and outputs are told. */
+void server_resized(struct server *server);
+/* fd gives struct input_event from a multi-touch screen whose axes end at max_x
+ * and max_y. pressure: it has ABS_MT_PRESSURE. */
+bool server_add_touch(struct server *server, int fd, int max_x, int max_y,
+                      bool pressure);
+/* The same from a keyboard, a mouse, or one that is both. Takes the fd. */
+bool server_add_device(struct server *server, int fd, bool keyboard,
+                       bool mouse);
+/* The same from a real touchpad, which moves the mouse in either mode of the
+ * touchscreen. Takes the fd. */
+struct touchpad; /* control.h's */
+bool server_add_pad(struct server *server, int fd,
+                    const struct touchpad *shape);
+/* The same from a pen on the screen, which moves the mouse to where it is.
+ * Takes the fd. */
+struct pen; /* control.h's */
+bool server_add_pen(struct server *server, int fd, const struct pen *shape);
+/* The client's own descriptor of /dev/kgsl-3d0. Takes the fd. */
+void server_add_gpu(struct server *server, int pid, int fd);
+/* In percent: 100 is a pixel for each step of the mouse. No desktop can set it,
+ * they only get told where the pointer is. */
+void server_mouse_speed(struct server *server, int percent);
+/* Whether the touchscreen moves the mouse, as a laptop's touchpad does. */
+void server_touchpad(struct server *server, bool on);
+/* Where the menu's button goes: CONTROL_BUTTON's number. */
+void server_menu_place(struct server *server, int place);
+/* Draws nothing and hears nothing, until server_show(). */
+void server_sleep(struct server *server);
+void server_run(struct server *server);
+void server_stop(struct server *server);
+void server_destroy(struct server *server);
+
+#endif

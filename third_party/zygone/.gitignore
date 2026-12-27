@@ -1,0 +1,10 @@
+# build output
+output/
+
+# machine-specific details: addresses, adb serials
+.local/*
+!.local/ENV.example.md
+__pycache__/
+
+# The app's signing key
+*.keystore

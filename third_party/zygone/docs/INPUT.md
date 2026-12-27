@@ -1,0 +1,124 @@
+# Touch, mouse and keyboard
+
+All of this works with and without a [takeover](TAKEOVER.md). A desktop inside Zygone cannot read a mouse or a
+keyboard itself, it only hears what Zygone tells it, so these settings are Zygone's, not the desktop's.
+
+The touchscreen belongs to the desktop while it is shown, and Android gets no touches. A desktop made for
+fingers, such as Plasma Mobile, needs nothing more. One made for a mouse wants [touchpad
+mode](#the-touchscreen-as-a-touchpad).
+
+## Zygone's menu
+
+A thin bar sits on the screen's right edge. Tap it, or swipe in from it, for a card with a tab per setting:
+
+| Tab | Does |
+|---|---|
+| Rotate | Turns the picture a quarter either way |
+| Zoom | Shows it 25 percent smaller or larger, from 50 to 300 |
+| Touch | Touchscreen or touchpad |
+| Speed | The [mouse's speed](#the-mouses-speed), a quarter slower or faster |
+| More | Android, Keyboard, Use the camera area, Brightness |
+
+- **Android** goes back to Android, as Volume Down held for 5 seconds does. Zygone's
+  [companion app](INSTALL.md#the-app) brings the desktop back.
+- **Keyboard** shows or hides [Zygone's own keyboard](#zygones-keyboard).
+- **Use the camera area** gives the desktop the strip beside the camera too. Off by default.
+- **Brightness** of the panel, on Android's own scale. During a takeover it lasts until Android comes back.
+
+Tap beside the card to close it. Hold the bar for half a second to drag it along the edge or to the other edge.
+Choices are kept. The bar and card never pass touches to the desktop, so they work even when a desktop has
+turned or scaled itself wrong. A touch that starts in the bar's 6 mm strip is the menu's.
+
+The same settings have commands, and lines a guest can write into Zygone's control pipe: see the
+[command line reference](USAGE.md#from-inside-the-guest).
+
+## Zygone's keyboard
+
+For a guest with no keyboard of its own. Menu, More, Keyboard. The desktop is made shorter to stay above it.
+
+- The top strip is on every page: Esc, Tab, Ctrl, Alt, `|`, `-` and the arrows in vim's h j k l order.
+- `?123` has digits and shell symbols, `1/2` the rest, `ABC` the letters. Fn has F1 to F12, Super, Insert,
+  Delete, Print Screen, the Menu key, Home, End, Page Up and Page Down.
+- Hold a page key and tap a symbol with another finger to type one symbol and come back.
+- Shift, Ctrl, Alt and Super stay down for the next key: Ctrl, then C, is Ctrl+C. Tap twice to lock.
+  Shift locked is Caps Lock, letters only.
+
+Keys go through the US layout. It starts hidden on each visit.
+
+## The touchscreen as a touchpad
+
+Menu, Touch, Touchpad. Or tap with four fingers: that toggles for this visit only. An on-screen keyboard
+wants plain touch.
+
+The gestures are those of a Linux laptop, with libinput's defaults:
+
+| Fingers | What they do |
+|---|---|
+| One, moving | the mouse |
+| One, tap | left click |
+| Two, tap | right click |
+| Three, tap | middle click, which pastes in many programs |
+| Any of these taps, and one finger right after it | holds that button to drag. After a one-finger tap, lifted at once: a double click |
+| Two, moving | scroll |
+| Two, apart, together or turning | pinch, or turn |
+| Three or four, moving | swipe, or pinch |
+| Four, tap | plain touch, and back |
+
+A tap is under 180 ms and 1.3 mm, and the one with four fingers under 300 ms in all. "Right after" is within 180 to
+220 ms. The mouse moves once a touch is no tap any more, so not for its first 1.3 mm. A drag that reaches the edge of
+the glass goes on if the finger comes back within 300 ms.
+
+Swipes and pinches are the desktop's to use. Sway does nothing with them until its config says so:
+
+```
+bindgesture swipe:right workspace prev
+bindgesture swipe:left workspace next
+```
+
+**Resizing a window in Sway** is Super and a drag with the right button: tap Super on [Zygone's
+keyboard](#zygones-keyboard) (Fn page), tap the window with two fingers, and at once drag with one. Tap Super again
+twice to let it go, or press any key.
+
+## A real touchpad
+
+One in a keyboard cover, or on USB or Bluetooth, has the gestures above but the tap with four fingers, whether the
+touchscreen is a touchpad or not. Zygone takes it until the visit ends, as it does a mouse.
+
+Its buttons work too. On a clickpad, which is pressed down anywhere, the fingers on it say which button: one is left,
+two are right, three are middle. Hold it down to drag, with another finger if you like.
+
+## A pen
+
+A pen made for the phone's own screen is a mouse that is where its tip is. Over the glass it moves the mouse, its
+tip is the left button, as is an eraser, and its side buttons are right and middle. It works on Zygone's menu and
+keyboard too. A desktop hears nothing of how hard it presses or how it is tilted.
+
+While the pen is at the glass, fingers and the hand that holds it do nothing.
+
+## The mouse's speed
+
+Menu, Speed, then − or +: a step slower or faster, from 10 to 1000 percent, 150 by default. It sets a
+plugged-in mouse and one finger on a touchpad of either kind. A desktop's own mouse setting does nothing: it only hears
+where the pointer is.
+
+## A USB mouse or keyboard
+
+Plug it in, before or while the desktop runs. Zygone takes it until the visit ends. The layout is US; the
+desktop can set its own on top.
+
+## The phone's own keys
+
+| Key | Android's UI on | During a takeover |
+|---|---|---|
+| Volume Down | the desktop's volume down. Held for 5 seconds: Android's screen shows again, and the desktop waits for Zygone's [companion app](INSTALL.md#the-app) | the desktop's volume down. Held for 5 seconds: ends the visit, and Android comes back |
+| Volume Up | the desktop's volume up | the desktop's volume up |
+| Power | Android's own | turns the screen off and on |
+
+How loud that is: see [Sound](SOUND.md#how-loud). Back on Android without a takeover, the desktop stays
+connected and waits, drawing nothing, and the container's apps keep running.
+
+Zygone does not take the touchscreen on a phone without a Volume Down key: there would be no way back.
+
+---
+
+Previous: [GPU](GPU.md) | Next: [Sound](SOUND.md)

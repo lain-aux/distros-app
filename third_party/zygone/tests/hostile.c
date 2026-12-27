@@ -1,0 +1,1197 @@
+/* Copyright (C) 2026 ravindu644 <droidcasts@protonmail.com>
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Clients that try to crash the server. A guest is not trusted, so the worst
+ * that may happen to the server is that it ends that client. usage: hostile
+ * SOCKET */
+#include "../src/server/panel.h"
+
+#include <fcntl.h>
+#include <fractional-scale-v1-client-protocol.h>
+#include <linux-dmabuf-client-protocol.h>
+#include <linux/udmabuf.h>
+#include <pointer-constraints-unstable-v1-client-protocol.h>
+#include <pointer-gestures-unstable-v1-client-protocol.h>
+#include <single-pixel-buffer-v1-client-protocol.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <viewporter-client-protocol.h>
+#include <wayland-client.h>
+#include <xdg-shell-client-protocol.h>
+
+static struct wl_compositor *compositor;
+static struct wl_subcompositor *subcompositor;
+static struct wl_shm *shm;
+static struct wl_seat *seat;
+static struct xdg_wm_base *base;
+static struct zwp_linux_dmabuf_v1 *dmabuf;
+static struct wp_viewporter *viewporter;
+static struct wp_fractional_scale_manager_v1 *fractional;
+static struct wp_single_pixel_buffer_manager_v1 *pixels;
+static struct zwp_pointer_constraints_v1 *constraints;
+static struct zwp_pointer_gestures_v1 *gestures;
+static struct wl_data_device_manager *manager;
+
+static void global(void *data, struct wl_registry *registry, uint32_t name,
+                   const char *interface, uint32_t version) {
+  (void)data;
+  (void)version;
+  if (!strcmp(interface, wl_compositor_interface.name))
+    compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 4);
+  else if (!strcmp(interface, wl_subcompositor_interface.name))
+    subcompositor =
+        wl_registry_bind(registry, name, &wl_subcompositor_interface, 1);
+  else if (!strcmp(interface, wl_shm_interface.name))
+    shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+  else if (!strcmp(interface, wl_seat_interface.name))
+    seat = wl_registry_bind(registry, name, &wl_seat_interface, 7);
+  else if (!strcmp(interface, xdg_wm_base_interface.name))
+    base = wl_registry_bind(registry, name, &xdg_wm_base_interface, 3);
+  else if (!strcmp(interface, zwp_linux_dmabuf_v1_interface.name))
+    dmabuf =
+        wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, 4);
+  else if (!strcmp(interface, wp_viewporter_interface.name))
+    viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
+  else if (!strcmp(interface, wp_single_pixel_buffer_manager_v1_interface.name))
+    pixels = wl_registry_bind(registry, name,
+                              &wp_single_pixel_buffer_manager_v1_interface, 1);
+  else if (!strcmp(interface, wp_fractional_scale_manager_v1_interface.name))
+    fractional = wl_registry_bind(registry, name,
+                                  &wp_fractional_scale_manager_v1_interface, 1);
+  else if (!strcmp(interface, zwp_pointer_constraints_v1_interface.name))
+    constraints = wl_registry_bind(registry, name,
+                                   &zwp_pointer_constraints_v1_interface, 1);
+  else if (!strcmp(interface, zwp_pointer_gestures_v1_interface.name))
+    gestures =
+        wl_registry_bind(registry, name, &zwp_pointer_gestures_v1_interface, 3);
+  else if (!strcmp(interface, wl_data_device_manager_interface.name))
+    manager =
+        wl_registry_bind(registry, name, &wl_data_device_manager_interface, 3);
+}
+
+static void global_remove(void *data, struct wl_registry *registry,
+                          uint32_t name) {
+  (void)data;
+  (void)registry;
+  (void)name;
+}
+
+static const struct wl_registry_listener listener = {global, global_remove};
+
+static int failed;
+static void fail(const char *what) {
+  fprintf(stderr, "FAILED: %s\n", what);
+  failed = 1;
+}
+
+static void configure(void *data, struct xdg_surface *surface,
+                      uint32_t serial) {
+  (void)data;
+  xdg_surface_ack_configure(surface, serial);
+}
+
+static const struct xdg_surface_listener surface_listener = {configure};
+
+static struct xdg_surface *window(struct wl_display *display,
+                                  struct wl_surface **surface) {
+  *surface = wl_compositor_create_surface(compositor);
+  struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(base, *surface);
+  xdg_surface_add_listener(xdg, &surface_listener, NULL);
+  xdg_surface_get_toplevel(xdg);
+  wl_surface_commit(*surface);
+  wl_display_roundtrip(display);
+  return xdg;
+}
+
+static struct wl_buffer *buffer(int fd, int width, int height) {
+  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, width * height * 4);
+  return wl_shm_pool_create_buffer(pool, 0, width, height, width * 4,
+                                   WL_SHM_FORMAT_ARGB8888);
+}
+
+/* Takes the memory away while the server draws from it. */
+static void shrink(struct wl_display *display) {
+  struct wl_surface *surface;
+  window(display, &surface);
+  const int fd = memfd_create("shrink", 0);
+  if (fd < 0 || ftruncate(fd, 1080 * 2340 * 4) < 0)
+    return;
+  wl_surface_attach(surface, buffer(fd, 1080, 2340), 0, 0);
+  wl_surface_commit(surface);
+  wl_display_flush(display);
+  if (ftruncate(fd, 0) < 0)
+    return;
+  for (int i = 0; i < 20 && wl_display_roundtrip(display) >= 0; i++) {
+    wl_surface_damage(surface, 0, 0, 1080, 2340);
+    wl_surface_commit(surface);
+    usleep(10000);
+  }
+}
+
+/* Numbers at the edges of an int, and buffers that are gone before they are
+ * shown. */
+static void numbers(struct wl_display *display) {
+  struct wl_surface *surface;
+  struct xdg_surface *xdg = window(display, &surface);
+  const int fd = memfd_create("numbers", 0);
+  if (fd < 0 || ftruncate(fd, 64 * 64 * 4) < 0)
+    return;
+  struct wl_buffer *small = buffer(fd, 64, 64);
+  xdg_surface_set_window_geometry(xdg, -2147483647, -2147483647, 2147483647,
+                                  2147483647);
+  wl_surface_damage(surface, -2147483647, 2147483647, 2147483647, 2147483647);
+  wl_surface_damage_buffer(surface, 2147483647, -5, 2147483647, 2147483647);
+  struct wl_region *region = wl_compositor_create_region(compositor);
+  wl_region_add(region, 2147483647, 2147483647, 2147483647, 2147483647);
+  wl_surface_set_input_region(surface, region);
+  wl_surface_attach(surface, small, 0, 0);
+  wl_surface_set_buffer_scale(surface, 100000);
+  wl_surface_commit(surface);
+  wl_buffer_destroy(small);
+  wl_surface_commit(surface);
+  wl_surface_destroy(surface); /* its window goes first, says the protocol */
+  for (int i = 0; i < 10 && wl_display_roundtrip(display) >= 0; i++)
+    usleep(10000);
+}
+
+/* Surfaces in surfaces in surfaces. */
+static void nested(struct wl_display *display) {
+  struct wl_surface *parent;
+  window(display, &parent);
+  for (int i = 0; i < 100000; i++) {
+    struct wl_surface *child = wl_compositor_create_surface(compositor);
+    wl_subcompositor_get_subsurface(subcompositor, child, parent);
+    wl_surface_commit(parent);
+    parent = child;
+    if (i % 1000 == 0 && wl_display_roundtrip(display) < 0)
+      return;
+  }
+  fail("100000 nested surfaces were accepted");
+}
+
+/* Popups that are each other's parent. */
+static void popups(struct wl_display *display) {
+  struct wl_surface *a = wl_compositor_create_surface(compositor),
+                    *b = wl_compositor_create_surface(compositor);
+  struct xdg_surface *xa = xdg_wm_base_get_xdg_surface(base, a),
+                     *xb = xdg_wm_base_get_xdg_surface(base, b);
+  struct xdg_positioner *p = xdg_wm_base_create_positioner(base);
+  xdg_positioner_set_size(p, 10, 10);
+  xdg_positioner_set_anchor_rect(p, 2147483647, -2147483647, 2147483647, 1);
+  xdg_positioner_set_offset(p, -2147483647, 2147483647);
+  xdg_surface_get_popup(xa, xb, p);
+  xdg_surface_get_popup(xb, xa, p);
+  wl_surface_commit(a);
+  wl_surface_commit(b);
+  wl_display_roundtrip(display);
+}
+
+/* Cursors that are gone while in use, that have children, and that are windows.
+ * Somebody has to move the mouse meanwhile. */
+static void cursors(struct wl_display *display) {
+  struct wl_surface *surface;
+  window(display, &surface);
+  const int fd = memfd_create("cursors", 0);
+  if (fd < 0 || ftruncate(fd, 1080 * 2340 * 4) < 0)
+    return;
+  wl_surface_attach(surface, buffer(fd, 1080, 2340), 0, 0);
+  wl_surface_commit(surface);
+  struct wl_pointer *pointer = wl_seat_get_pointer(seat);
+  wl_seat_get_keyboard(seat);
+  for (int i = 0; i < 50 && wl_display_roundtrip(display) >= 0; i++) {
+    struct wl_surface *cursor = wl_compositor_create_surface(compositor),
+                      *child = wl_compositor_create_surface(compositor);
+    wl_subcompositor_get_subsurface(subcompositor, child, cursor);
+    wl_surface_attach(cursor, buffer(fd, 64, 64), 0, 0);
+    wl_surface_attach(child, buffer(fd, 64, 64), 0, 0);
+    wl_surface_commit(child);
+    wl_pointer_set_cursor(pointer, 0, cursor, 2147483647 * (i & 1), -i);
+    wl_surface_commit(cursor);
+    usleep(5000);
+    wl_display_roundtrip(display);
+    wl_surface_destroy(i & 2 ? child : cursor);
+  }
+  wl_pointer_set_cursor(pointer, 0, surface, 0, 0);
+  if (wl_display_roundtrip(display) >= 0)
+    fail("a window was accepted as a cursor");
+}
+
+#define XRGB8888 0x34325258
+
+static void refused(struct wl_display *display, const char *what) {
+  if (wl_display_roundtrip(display) >= 0)
+    fail(what);
+}
+
+/* A file that says it is a GPU's memory. It could be cut short at any time. */
+static void posing(struct wl_display *display) {
+  const int fd = memfd_create("posing", 0);
+  if (fd < 0 || ftruncate(fd, 64 * 64 * 4) < 0)
+    return;
+  struct zwp_linux_buffer_params_v1 *params =
+      zwp_linux_dmabuf_v1_create_params(dmabuf);
+  zwp_linux_buffer_params_v1_add(params, fd, 0, 0, 64 * 4, 0, 0);
+  zwp_linux_buffer_params_v1_create_immed(params, 64, 64, XRGB8888, 0);
+  refused(display, "a file as a dma-buf");
+}
+
+/* The same, asked nicely, only has to hear a no. */
+static void asking(struct wl_display *display) {
+  const int fd = memfd_create("asking", 0);
+  if (fd < 0 || ftruncate(fd, 64 * 64 * 4) < 0)
+    return;
+  struct zwp_linux_buffer_params_v1 *params =
+      zwp_linux_dmabuf_v1_create_params(dmabuf);
+  zwp_linux_buffer_params_v1_add(params, fd, 0, 0, 64 * 4, 0, 0);
+  zwp_linux_buffer_params_v1_create(params, 64, 64, XRGB8888, 0);
+  if (wl_display_roundtrip(display) < 0)
+    fail("asking for a buffer ended the client");
+  zwp_linux_buffer_params_v1_create(params, 64, 64, XRGB8888, 0);
+  refused(display, "asking twice");
+}
+
+static int real_dmabuf(void) {
+  const int device = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+  const struct udmabuf_create args = {
+      .memfd = (uint32_t)memfd_create("real", MFD_ALLOW_SEALING), .size = 4096};
+  if (device < 0 || ftruncate((int)args.memfd, 4096) < 0 ||
+      fcntl((int)args.memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0)
+    return -1;
+  return ioctl(device, UDMABUF_CREATE, &args);
+}
+
+static void real(struct wl_display *display, uint32_t plane, uint32_t offset,
+                 uint32_t stride, int width, int height, uint32_t format,
+                 const char *what) {
+  const int fd = real_dmabuf();
+  if (fd < 0)
+    return; /* no /dev/udmabuf here */
+  struct zwp_linux_buffer_params_v1 *params =
+      zwp_linux_dmabuf_v1_create_params(dmabuf);
+  zwp_linux_buffer_params_v1_add(params, fd, plane, offset, stride, 0, 0);
+  zwp_linux_buffer_params_v1_create_immed(params, width, height, format, 0);
+  refused(display, what);
+}
+static void tall(struct wl_display *display) {
+  real(display, 0, 0, 128, 32, 33, XRGB8888, "a row too many");
+}
+static void wide(struct wl_display *display) {
+  real(display, 0, 0, 124, 32, 32, XRGB8888, "a stride too small");
+}
+static void shifted(struct wl_display *display) {
+  real(display, 0, 4294967292u, 128, 32, 32, XRGB8888, "an offset outside");
+}
+static void huge(struct wl_display *display) {
+  real(display, 0, 0, 4294967292u, 2147483647, 2147483647, XRGB8888,
+       "a huge size");
+}
+static void negative(struct wl_display *display) {
+  real(display, 0, 0, 128, -32, -32, XRGB8888, "a negative size");
+}
+static void planes(struct wl_display *display) {
+  real(display, 1, 0, 128, 32, 32, XRGB8888, "a second plane");
+}
+static void formats(struct wl_display *display) {
+  real(display, 0, 0, 128, 32, 32, 0x3231564e, "a video format");
+}
+static void nothing_added(struct wl_display *display) {
+  zwp_linux_buffer_params_v1_create_immed(
+      zwp_linux_dmabuf_v1_create_params(dmabuf), 32, 32, XRGB8888, 0);
+  refused(display, "a buffer of nothing");
+}
+
+/* Gone while it is on the screen. */
+static void pulled(struct wl_display *display) {
+  const int fd = real_dmabuf();
+  if (fd < 0)
+    return;
+  struct wl_surface *surface;
+  window(display, &surface);
+  struct zwp_linux_buffer_params_v1 *params =
+      zwp_linux_dmabuf_v1_create_params(dmabuf);
+  zwp_linux_buffer_params_v1_add(params, fd, 0, 0, 128, 0, 0);
+  struct wl_buffer *buffer =
+      zwp_linux_buffer_params_v1_create_immed(params, 32, 32, XRGB8888, 0);
+  wl_surface_attach(surface, buffer, 0, 0);
+  wl_surface_commit(surface);
+  wl_buffer_destroy(buffer);
+  close(fd);
+  for (int i = 0; i < 10; i++) {
+    wl_surface_damage(surface, 0, 0, 32, 32);
+    wl_surface_commit(surface);
+    if (wl_display_roundtrip(display) < 0) {
+      fail("a good dma-buf was refused");
+      return;
+    }
+    usleep(10000);
+  }
+}
+
+/* Stacks of the guest's GPU memory, which a panel that shows it puts on layers
+ * of their own. */
+
+/* A real 32x32 ARGB8888 dma-buf, or NULL where there is no /dev/udmabuf. */
+static struct wl_buffer *real_buffer(void) {
+  const int fd = real_dmabuf();
+  if (fd < 0)
+    return NULL;
+  struct zwp_linux_buffer_params_v1 *params =
+      zwp_linux_dmabuf_v1_create_params(dmabuf);
+  zwp_linux_buffer_params_v1_add(params, fd, 0, 0, 128, 0, 0);
+  struct wl_buffer *made = zwp_linux_buffer_params_v1_create_immed(
+      params, 32, 32, 0x34325241 /* ARGB8888 */, 0);
+  close(fd);
+  return made;
+}
+
+/* A window of GPU memory with count more over it, at x, y from it. */
+static struct wl_surface *stack(struct wl_display *display, int count,
+                                struct wl_surface **subs,
+                                struct wl_buffer **buffers, int x, int y) {
+  struct wl_surface *surface;
+  window(display, &surface);
+  for (int i = 0; i < count; i++) {
+    subs[i] = wl_compositor_create_surface(compositor);
+    wl_subsurface_set_position(
+        wl_subcompositor_get_subsurface(subcompositor, subs[i], surface),
+        x * (i % 2 ? -1 : 1), y * (i % 2 ? -1 : 1));
+    wl_surface_attach(subs[i], buffers[i], 0, 0);
+    wl_surface_commit(subs[i]);
+  }
+  wl_surface_attach(surface, buffers[count], 0, 0);
+  wl_surface_commit(surface);
+  return surface;
+}
+
+static void frames(struct wl_display *display, struct wl_surface *surface,
+                   int count, const char *what) {
+  for (int i = 0; i < count; i++) {
+    wl_surface_damage(surface, 0, 0, 32, 32);
+    wl_surface_commit(surface);
+    if (wl_display_roundtrip(display) < 0) {
+      fail(what);
+      return;
+    }
+  }
+}
+
+/* One more than show() takes, then as deep as one and back, frame by frame. */
+static void deep(struct wl_display *display) {
+  struct wl_surface *subs[MAX_SHOWN + 1];
+  struct wl_buffer *buffers[MAX_SHOWN + 2];
+  for (int i = 0; i < MAX_SHOWN + 2; i++)
+    if (!(buffers[i] = real_buffer()))
+      return;
+  struct wl_surface *surface =
+      stack(display, MAX_SHOWN + 1, subs, buffers, 3, 5);
+  for (int i = 0; i < 300; i++) {
+    for (int j = 0; j < MAX_SHOWN + 1; j++) {
+      wl_surface_attach(subs[j], i % 2 ? NULL : buffers[j], 0, 0);
+      wl_surface_commit(subs[j]);
+    }
+    wl_surface_commit(surface);
+    if (i % 30 == 0 && wl_display_roundtrip(display) < 0) {
+      fail("a stack that grows and shrinks ended us");
+      return;
+    }
+  }
+  frames(display, surface, 5, "a stack too deep ended us");
+}
+
+/* One buffer on two surfaces of a stack, then the surface and the buffer
+ * gone while they may be shown. */
+static void twice(struct wl_display *display) {
+  struct wl_buffer *one = real_buffer();
+  if (!one)
+    return;
+  struct wl_surface *sub;
+  struct wl_buffer *buffers[] = {one, one};
+  struct wl_surface *surface = stack(display, 1, &sub, buffers, 0, 0);
+  frames(display, surface, 3, "a buffer on two layers ended us");
+  wl_surface_destroy(sub);
+  wl_buffer_destroy(one);
+  frames(display, surface, 5, "a buffer on two layers, gone, ended us");
+}
+
+/* Far past the panel's edges, either way. */
+static void far_layers(struct wl_display *display) {
+  struct wl_surface *subs[2];
+  struct wl_buffer *buffers[3];
+  for (int i = 0; i < 3; i++)
+    if (!(buffers[i] = real_buffer()))
+      return;
+  frames(display, stack(display, 2, subs, buffers, 1 << 20, 1 << 20), 10,
+         "layers far off the panel ended us");
+}
+
+/* A viewport that cuts a pixel: render() takes 256ths, Android whole ones. */
+static void cut_pixel(struct wl_display *display) {
+  struct wl_surface *sub;
+  struct wl_buffer *buffers[2] = {real_buffer(), real_buffer()};
+  if (!buffers[0] || !buffers[1])
+    return;
+  struct wl_surface *surface = stack(display, 1, &sub, buffers, 0, 0);
+  struct wp_viewport *view = wp_viewporter_get_viewport(viewporter, sub);
+  wp_viewport_set_source(view, 1, 1, wl_fixed_from_int(8),
+                         wl_fixed_from_int(8));
+  wp_viewport_set_destination(view, 64, 64);
+  wl_surface_commit(sub);
+  frames(display, surface, 10, "a viewport cutting a pixel ended us");
+}
+
+/* The memory gone while it is a layer: the server holds what it needs. */
+static void pulled_layer(struct wl_display *display) {
+  struct wl_surface *sub;
+  struct wl_buffer *buffers[2] = {real_buffer(), real_buffer()};
+  if (!buffers[0] || !buffers[1])
+    return;
+  struct wl_surface *surface = stack(display, 1, &sub, buffers, 4, 4);
+  frames(display, surface, 3, "a stack ended us");
+  wl_buffer_destroy(buffers[0]);
+  frames(display, surface, 10, "a layer's buffer gone ended us");
+}
+
+/* A stride of one byte for each pixel: libwayland lets that through, and the
+ * server would read four times as far as the memory goes. */
+static void narrow(struct wl_display *display) {
+  struct wl_surface *surface;
+  window(display, &surface);
+  const int fd = memfd_create("narrow", 0);
+  if (fd < 0 || ftruncate(fd, 4096) < 0)
+    return;
+  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 4096);
+  wl_surface_attach(
+      surface,
+      wl_shm_pool_create_buffer(pool, 0, 4096, 1, 4096, WL_SHM_FORMAT_XRGB8888),
+      0, 0);
+  wl_surface_commit(surface);
+  refused(display, "a stride of one byte for each pixel");
+}
+
+/* A popup role, taken away and given again with another parent. The first
+ * parent must not remember it. */
+static void roles(struct wl_display *display) {
+  struct wl_surface *a, *b, *c = wl_compositor_create_surface(compositor);
+  struct xdg_surface *xa = window(display, &a), *xb = window(display, &b);
+  struct xdg_surface *xc = xdg_wm_base_get_xdg_surface(base, c);
+  struct xdg_positioner *p = xdg_wm_base_create_positioner(base);
+  xdg_positioner_set_size(p, 10, 10);
+  xdg_positioner_set_anchor_rect(p, 0, 0, 1, 1);
+  xdg_popup_destroy(xdg_surface_get_popup(xc, xa, p));
+  struct xdg_popup *popup = xdg_surface_get_popup(xc, xb, p);
+  wl_display_roundtrip(display);
+  xdg_popup_destroy(popup);
+  xdg_surface_destroy(xc);
+  wl_display_roundtrip(display);
+  xdg_surface_destroy(xa);
+  if (wl_display_roundtrip(display) < 0)
+    fail("a second popup role ended the client");
+}
+
+/* Two chains that are each short enough, joined into one that is not. */
+static void joined(struct wl_display *display) {
+  struct wl_surface *root = NULL;
+  for (int k = 0; k < 40; k++) {
+    struct wl_surface *chain[20];
+    for (int i = 0; i < 20; i++) {
+      chain[i] = wl_compositor_create_surface(compositor);
+      if (i > 0)
+        wl_subcompositor_get_subsurface(subcompositor, chain[i], chain[i - 1]);
+    }
+    if (root)
+      wl_subcompositor_get_subsurface(subcompositor, root, chain[19]);
+    root = chain[0];
+    if (wl_display_roundtrip(display) < 0)
+      return;
+  }
+  fail("800 nested surfaces were accepted, joined from short chains");
+}
+
+static void joined_popups(struct wl_display *display) {
+  struct xdg_positioner *p = xdg_wm_base_create_positioner(base);
+  xdg_positioner_set_size(p, 1, 1);
+  xdg_positioner_set_anchor_rect(p, 0, 0, 1, 1);
+  struct xdg_surface *root = NULL;
+  for (int k = 0; k < 40; k++) {
+    struct xdg_surface *chain[20];
+    for (int i = 0; i < 20; i++) {
+      chain[i] = xdg_wm_base_get_xdg_surface(
+          base, wl_compositor_create_surface(compositor));
+      if (i > 0)
+        xdg_surface_get_popup(chain[i], chain[i - 1], p);
+    }
+    if (root)
+      xdg_surface_get_popup(root, chain[19], p);
+    root = chain[0];
+    if (wl_display_roundtrip(display) < 0)
+      return;
+  }
+  fail("800 nested popups were accepted, joined from short chains");
+}
+
+/* A window that says it is as far away as a number goes, and a popup on it
+ * with the largest of everything. The sums must still fit. */
+static void far(struct wl_display *display) {
+  struct wl_surface *surface;
+  struct xdg_surface *xdg = window(display, &surface);
+  const int fd = memfd_create("far", 0);
+  if (fd < 0 || ftruncate(fd, 64 * 64 * 4) < 0)
+    return;
+  xdg_surface_set_window_geometry(xdg, -2147483647 - 1, -2147483647 - 1, 1, 1);
+  wl_surface_attach(surface, buffer(fd, 64, 64), 0, 0);
+  wl_surface_commit(surface);
+  wl_display_roundtrip(display);
+  struct xdg_positioner *p = xdg_wm_base_create_positioner(base);
+  xdg_positioner_set_size(p, 1 << 20, 1 << 20);
+  xdg_positioner_set_anchor_rect(p, -(1 << 20), -(1 << 20), 0, 0);
+  xdg_positioner_set_anchor(p, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+  xdg_positioner_set_gravity(p, XDG_POSITIONER_GRAVITY_TOP_LEFT);
+  xdg_positioner_set_offset(p, -(1 << 20), -(1 << 20));
+  xdg_surface_get_popup(xdg_wm_base_get_xdg_surface(
+                            base, wl_compositor_create_surface(compositor)),
+                        xdg, p);
+  if (wl_display_roundtrip(display) < 0)
+    fail("a far away popup ended the client");
+}
+
+/* A window of 64x64, not committed yet, with a viewport. */
+static struct wp_viewport *viewed(struct wl_display *display,
+                                  struct wl_surface **surface) {
+  window(display, surface);
+  const int fd = memfd_create("viewed", 0);
+  if (fd >= 0 && ftruncate(fd, 64 * 64 * 4) == 0)
+    wl_surface_attach(*surface, buffer(fd, 64, 64), 0, 0);
+  return wp_viewporter_get_viewport(viewporter, *surface);
+}
+
+static void source(struct wl_display *display, double x, double y, double w,
+                   double h, const char *what) {
+  struct wl_surface *surface;
+  wp_viewport_set_source(viewed(display, &surface), wl_fixed_from_double(x),
+                         wl_fixed_from_double(y), wl_fixed_from_double(w),
+                         wl_fixed_from_double(h));
+  wl_surface_commit(surface);
+  refused(display, what);
+}
+static void minus_source(struct wl_display *display) {
+  source(display, -2, 0, 10, 10, "a source at -2");
+}
+static void empty_source(struct wl_display *display) {
+  source(display, 0, 0, 0, 10, "a source 0 wide");
+}
+static void half_unset(struct wl_display *display) {
+  source(display, -1, -1, -1, 10, "a source unset in part");
+}
+static void half_pixels(struct wl_display *display) {
+  source(display, 0, 0, 10.5, 10, "a source of half pixels, no destination");
+}
+static void far_source(struct wl_display *display) {
+  source(display, 8388607, 8388607, 8388607, 8388607, "a source far outside");
+}
+
+static void destination(struct wl_display *display, int width, int height,
+                        const char *what) {
+  struct wl_surface *surface;
+  wp_viewport_set_destination(viewed(display, &surface), width, height);
+  wl_surface_commit(surface);
+  refused(display, what);
+}
+static void empty_dest(struct wl_display *display) {
+  destination(display, 0, 10, "a destination 0 wide");
+}
+static void minus_dest(struct wl_display *display) {
+  destination(display, -1, 10, "a destination unset in part");
+}
+
+/* A scale so large that the buffer has no whole unit left. */
+static void huge_scale(struct wl_display *display) {
+  struct wl_surface *surface;
+  wp_viewport_set_source(viewed(display, &surface), 0, 0, wl_fixed_from_int(1),
+                         wl_fixed_from_int(1));
+  wl_surface_set_buffer_scale(surface, 2147483647);
+  wl_surface_commit(surface);
+  refused(display, "a source outside a buffer at a huge scale");
+}
+
+/* Within the buffer at first, then a smaller buffer comes through a synced
+ * subsurface: the cached commit has to be checked against that one. */
+static void cached_out(struct wl_display *display) {
+  struct wl_surface *parent, *child = wl_compositor_create_surface(compositor);
+  window(display, &parent);
+  wl_subcompositor_get_subsurface(subcompositor, child, parent);
+  const int fd = memfd_create("cached", 0);
+  if (fd < 0 || ftruncate(fd, 64 * 64 * 4) < 0)
+    return;
+  struct wp_viewport *view = wp_viewporter_get_viewport(viewporter, child);
+  wl_surface_attach(child, buffer(fd, 64, 64), 0, 0);
+  wp_viewport_set_source(view, 0, 0, wl_fixed_from_int(64),
+                         wl_fixed_from_int(64));
+  wl_surface_commit(child);
+  wl_surface_attach(child, buffer(fd, 8, 8), 0, 0);
+  wl_surface_commit(child);
+  refused(display, "a cached buffer smaller than the source");
+}
+
+static void two_views(struct wl_display *display) {
+  struct wl_surface *surface;
+  viewed(display, &surface);
+  wp_viewporter_get_viewport(viewporter, surface);
+  refused(display, "a second viewport");
+}
+
+/* One whose surface is gone is destroyed late, then a surface asks twice. */
+static void two_scales(struct wl_display *display) {
+  struct wl_surface *surface = wl_compositor_create_surface(compositor);
+  struct wp_fractional_scale_v1 *scale =
+      wp_fractional_scale_manager_v1_get_fractional_scale(fractional, surface);
+  wl_surface_destroy(surface);
+  wp_fractional_scale_v1_destroy(scale);
+  surface = wl_compositor_create_surface(compositor);
+  scale =
+      wp_fractional_scale_manager_v1_get_fractional_scale(fractional, surface);
+  wp_fractional_scale_v1_destroy(scale);
+  wp_fractional_scale_manager_v1_get_fractional_scale(fractional, surface);
+  if (wl_display_roundtrip(display) < 0)
+    fail("a fractional scale could not be asked for again");
+  wp_fractional_scale_manager_v1_get_fractional_scale(fractional, surface);
+  refused(display, "a second fractional scale");
+}
+
+/* Its surface is gone. Destroying it is fine, using it is not. */
+static void orphan(struct wl_display *display) {
+  struct wl_surface *surface;
+  struct wp_viewport *view = viewed(display, &surface);
+  wl_surface_destroy(surface);
+  wp_viewport_destroy(view);
+  if (wl_display_roundtrip(display) < 0)
+    fail("an orphaned viewport could not be destroyed");
+  view = viewed(display, &surface);
+  wl_surface_destroy(surface);
+  wp_viewport_set_destination(view, 10, 10);
+  refused(display, "an orphaned viewport was used");
+}
+
+/* The largest of everything that is allowed, on a window and on a cursor at a
+ * huge scale, while the mouse moves. */
+static void stretched(struct wl_display *display) {
+  struct wl_surface *surface;
+  struct wp_viewport *view = viewed(display, &surface);
+  wp_viewport_set_source(view, wl_fixed_from_double(63.99609375), 0, 1, 1);
+  wp_viewport_set_destination(view, 2147483647, 2147483647);
+  wl_surface_commit(surface);
+  struct wl_surface *cursor = wl_compositor_create_surface(compositor);
+  const int fd = memfd_create("stretched", 0);
+  if (fd < 0 || ftruncate(fd, 64 * 64 * 4) < 0)
+    return;
+  wl_surface_attach(cursor, buffer(fd, 64, 64), 0, 0);
+  wl_surface_set_buffer_scale(cursor, 2147483647);
+  wp_viewport_set_destination(wp_viewporter_get_viewport(viewporter, cursor),
+                              2147483647, 2147483647);
+  wl_surface_commit(cursor);
+  struct wl_pointer *pointer = wl_seat_get_pointer(seat);
+  for (int i = 0; i < 20; i++) {
+    if (wl_display_roundtrip(display) < 0) {
+      fail("allowed sizes ended the client");
+      return;
+    }
+    wl_pointer_set_cursor(pointer, 0, cursor, i, -i);
+    wp_viewport_set_destination(view, 2147483647 - i, 2147483647);
+    wl_surface_damage(surface, 0, 0, 2147483647, 2147483647);
+    wl_surface_commit(surface);
+    usleep(10000);
+  }
+}
+
+/* Colours that are not premultiplied, or nothing, or everything; one pixel as
+ * a window, stretched, as a cursor, and gone while it is shown. None of it is
+ * wrong enough to end the client. */
+static void odd_pixels(struct wl_display *display) {
+  static const uint32_t colours[][4] = {
+      {0xffffffff, 0xffffffff, 0xffffffff, 0},
+      {0, 0, 0, 0},
+      {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
+      {1, 0x7fffffff, 0x80000000, 0x00ffffff}};
+  struct wl_surface *surface;
+  struct wp_viewport *view = viewed(display, &surface);
+  struct wl_pointer *pointer = wl_seat_get_pointer(seat);
+  for (int i = 0; i < 20; i++) {
+    const uint32_t *c = colours[i % 4];
+    struct wl_buffer *pixel =
+        wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(
+            pixels, c[0], c[1], c[2], c[3]);
+    wl_surface_attach(surface, pixel, 0, 0);
+    wp_viewport_set_destination(view, i & 1 ? 2147483647 : -1, i & 1 ? 1 : -1);
+    wl_surface_damage(surface, 0, 0, 2147483647, 2147483647);
+    wl_surface_commit(surface);
+    struct wl_surface *cursor = wl_compositor_create_surface(compositor);
+    wl_surface_attach(cursor, pixel, 0, 0);
+    wl_surface_commit(cursor);
+    wl_pointer_set_cursor(pointer, 0, cursor, 0, 0);
+    if (i % 3 == 0)
+      wl_buffer_destroy(pixel);
+    if (i == 19) /* its buffers stay */
+      wp_single_pixel_buffer_manager_v1_destroy(pixels);
+    if (wl_display_roundtrip(display) < 0) {
+      fail("single pixels ended the client");
+      return;
+    }
+    usleep(10000);
+  }
+}
+
+static void locked_on(void *data, struct zwp_locked_pointer_v1 *locked) {
+  (void)data;
+  (void)locked;
+  fail("a lock was turned on or off");
+}
+static const struct zwp_locked_pointer_v1_listener locked_listener = {
+    locked_on, locked_on};
+static void confined_on(void *data, struct zwp_confined_pointer_v1 *confined) {
+  (void)data;
+  (void)confined;
+  fail("a confinement was turned on or off");
+}
+static const struct zwp_confined_pointer_v1_listener confined_listener = {
+    confined_on, confined_on};
+
+/* Locks and confinements: one at a time on a surface, never turned on, and
+ * still fine to use after their surface and pointer are gone. */
+static void constrained(struct wl_display *display) {
+  struct wl_surface *surface = wl_compositor_create_surface(compositor),
+                    *other = wl_compositor_create_surface(compositor);
+  struct wl_pointer *pointer = wl_seat_get_pointer(seat);
+  struct wl_region *region = wl_compositor_create_region(compositor);
+  wl_region_add(region, -2147483647, -2147483647, 2147483647, 2147483647);
+  struct zwp_locked_pointer_v1 *locked =
+      zwp_pointer_constraints_v1_lock_pointer(constraints, surface, pointer,
+                                              region, 7 /* no such lifetime */);
+  zwp_locked_pointer_v1_add_listener(locked, &locked_listener, NULL);
+  zwp_locked_pointer_v1_set_cursor_position_hint(locked, -2147483647 - 1,
+                                                 2147483647);
+  zwp_locked_pointer_v1_set_region(locked, region);
+  zwp_locked_pointer_v1_destroy(locked);
+  struct zwp_confined_pointer_v1 *confined =
+      zwp_pointer_constraints_v1_confine_pointer(
+          constraints, surface, pointer, NULL,
+          ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+  zwp_confined_pointer_v1_add_listener(confined, &confined_listener, NULL);
+  wl_region_destroy(region);
+  zwp_confined_pointer_v1_set_region(confined, NULL);
+  locked = zwp_pointer_constraints_v1_lock_pointer(
+      constraints, other, pointer, NULL,
+      ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+  wl_surface_destroy(other);
+  wl_pointer_release(pointer);
+  zwp_locked_pointer_v1_set_region(locked, NULL);
+  zwp_locked_pointer_v1_set_cursor_position_hint(locked, 0, 0);
+  zwp_locked_pointer_v1_destroy(locked);
+  for (int i = 0; i < 10; i++) {
+    if (wl_display_roundtrip(display) < 0) {
+      fail("a lock or confinement was refused");
+      return;
+    }
+    usleep(10000);
+  }
+  zwp_pointer_constraints_v1_lock_pointer(
+      constraints, surface, wl_seat_get_pointer(seat), NULL,
+      ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+  const struct wl_interface *interface;
+  uint32_t id;
+  if (wl_display_roundtrip(display) >= 0 ||
+      wl_display_get_protocol_error(display, &interface, &id) !=
+          ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED)
+    fail("a second constraint on a surface");
+}
+
+/* Gestures: a crowd of objects that outlive their pointer and their manager,
+ * and go in another order than they came. */
+static void gestured(struct wl_display *display) {
+  struct wl_pointer *pointer = wl_seat_get_pointer(seat);
+  struct zwp_pointer_gesture_swipe_v1 *swipes[200];
+  struct zwp_pointer_gesture_pinch_v1 *pinches[200];
+  struct zwp_pointer_gesture_hold_v1 *holds[200];
+  for (int i = 0; i < 200; i++) {
+    swipes[i] = zwp_pointer_gestures_v1_get_swipe_gesture(gestures, pointer);
+    pinches[i] = zwp_pointer_gestures_v1_get_pinch_gesture(gestures, pointer);
+    holds[i] = zwp_pointer_gestures_v1_get_hold_gesture(gestures, pointer);
+  }
+  wl_pointer_release(pointer);
+  zwp_pointer_gestures_v1_release(gestures);
+  if (wl_display_roundtrip(display) < 0)
+    fail("gesture objects whose pointer and manager went were refused");
+  for (int i = 0; i < 200; i += 2) { /* the others go with the client */
+    zwp_pointer_gesture_hold_v1_destroy(holds[i]);
+    zwp_pointer_gesture_swipe_v1_destroy(swipes[199 - i]);
+    zwp_pointer_gesture_pinch_v1_destroy(pinches[i]);
+  }
+  if (wl_display_roundtrip(display) < 0)
+    fail("destroying gesture objects was refused");
+}
+
+/* The clipboard. An attack shows a window first, so it has the keyboard and is
+ * offered its own selection. */
+static const char *socket_path;
+static int offers, longest, sends, cancels;
+static struct wl_data_offer *selected;
+
+static void offered(void *data, struct wl_data_offer *offer, const char *mime) {
+  (void)data;
+  (void)offer;
+  offers++;
+  if ((int)strlen(mime) > longest)
+    longest = (int)strlen(mime);
+}
+static const struct wl_data_offer_listener offer_listener = {.offer = offered};
+
+static void data_offer(void *data, struct wl_data_device *device,
+                       struct wl_data_offer *offer) {
+  (void)data;
+  (void)device;
+  offers = longest = 0;
+  wl_data_offer_add_listener(offer, &offer_listener, NULL);
+}
+static void selection(void *data, struct wl_data_device *device,
+                      struct wl_data_offer *offer) {
+  (void)data;
+  (void)device;
+  selected = offer; /* the old ones stay, to be used when they are stale */
+}
+static const struct wl_data_device_listener device_listener = {
+    .data_offer = data_offer, .selection = selection};
+
+static void target(void *data, struct wl_data_source *source,
+                   const char *mime) {
+  (void)data;
+  (void)source;
+  (void)mime;
+}
+static void send_data(void *data, struct wl_data_source *source,
+                      const char *mime, int fd) {
+  (void)data;
+  (void)source;
+  (void)mime;
+  sends++;
+  close(fd); /* a write could raise SIGPIPE: the reader may be gone */
+}
+static void cancelled(void *data, struct wl_data_source *source) {
+  (void)data;
+  (void)source;
+  cancels++;
+}
+static const struct wl_data_source_listener source_listener = {
+    .target = target, .send = send_data, .cancelled = cancelled};
+
+/* A window on top, and a data device. */
+static struct wl_data_device *focused(struct wl_display *display) {
+  struct wl_surface *surface;
+  window(display, &surface);
+  const int fd = memfd_create("focused", 0);
+  if (fd >= 0 && ftruncate(fd, 64 * 64 * 4) == 0)
+    wl_surface_attach(surface, buffer(fd, 64, 64), 0, 0);
+  wl_surface_commit(surface);
+  struct wl_data_device *device =
+      wl_data_device_manager_get_data_device(manager, seat);
+  wl_data_device_add_listener(device, &device_listener, NULL);
+  selected = NULL;
+  wl_display_roundtrip(display);
+  sends = cancels = 0;
+  return device;
+}
+
+static struct wl_data_source *data_source(const char *mime) {
+  struct wl_data_source *source =
+      wl_data_device_manager_create_data_source(manager);
+  wl_data_source_add_listener(source, &source_listener, NULL);
+  if (mime)
+    wl_data_source_offer(source, mime);
+  return source;
+}
+
+/* What came through a pipe whose writing end went to a receive: 0 when it was
+ * closed with nothing in it. -1 when it is still open somewhere. */
+static int pasted(struct wl_display *display, int fds[2]) {
+  close(fds[1]);
+  wl_display_roundtrip(display);
+  char got[8];
+  const int n = fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0
+                    ? -1
+                    : (int)read(fds[0], got, sizeof(got));
+  close(fds[0]);
+  return n;
+}
+
+/* Mime types too long and too many: the paste sees the ones that fit. */
+static void mimes(struct wl_display *display) {
+  struct wl_data_device *device = focused(display);
+  struct wl_data_source *source = data_source(NULL);
+  char mime[2000];
+  memset(mime, 'x', sizeof(mime) - 1);
+  mime[sizeof(mime) - 1] = 0;
+  wl_data_source_offer(source, mime);
+  wl_data_source_offer(source, "");
+  for (int i = 0; i < 200; i++) {
+    snprintf(mime, sizeof(mime), "text/plain;n=%d", i);
+    wl_data_source_offer(source, mime);
+  }
+  wl_data_device_set_selection(device, source, 0);
+  if (wl_display_roundtrip(display) < 0) {
+    fail("many mime types ended the client");
+    return;
+  }
+  if (!selected || offers != 64 || longest > 255)
+    fail("the paste was offered all the types, or none");
+  int fds[2];
+  if (!selected || pipe(fds) < 0)
+    return;
+  memset(mime, 'x', sizeof(mime) - 1);
+  wl_data_offer_receive(selected, mime, fds[1]);
+  if (pasted(display, fds) != 0 || sends)
+    fail("a paste of a type never offered reached the source");
+}
+
+static void reused(struct wl_display *display) {
+  struct wl_data_device *device = focused(display);
+  struct wl_data_source *source = data_source("text/plain");
+  wl_data_device_set_selection(device, source, 0);
+  wl_data_device_set_selection(device, NULL, 0);
+  wl_data_device_set_selection(device, source, 0);
+  const struct wl_interface *interface;
+  uint32_t id;
+  if (wl_display_roundtrip(display) >= 0 ||
+      wl_display_get_protocol_error(display, &interface, &id) !=
+          WL_DATA_DEVICE_ERROR_USED_SOURCE)
+    fail("a source was the selection twice");
+}
+
+/* Offers of a selection that was replaced, cleared, or whose source is gone
+ * get nothing, and their pipe is closed. */
+static void stale(struct wl_display *display) {
+  struct wl_data_device *device = focused(display);
+  struct wl_data_offer *old[3];
+  struct wl_data_source *source = data_source("text/plain");
+  wl_data_device_set_selection(device, source, 0);
+  wl_display_roundtrip(display);
+  old[0] = selected;
+  wl_data_device_set_selection(device, data_source("text/plain"), 0);
+  wl_display_roundtrip(display);
+  old[1] = selected;
+  wl_data_device_set_selection(device, NULL, 0);
+  wl_display_roundtrip(display);
+  wl_data_device_set_selection(device, source = data_source("text/plain"), 0);
+  wl_display_roundtrip(display);
+  old[2] = selected;
+  wl_data_source_destroy(source);
+  for (int i = 0; i < 3; i++) {
+    int fds[2];
+    if (!old[i] || pipe(fds) < 0) {
+      fail("a selection was not offered");
+      return;
+    }
+    wl_data_offer_receive(old[i], "text/plain", fds[1]);
+    if (pasted(display, fds) != 0)
+      fail("a stale offer's pipe was kept open, or written to");
+  }
+  if (sends || cancels != 2 || selected)
+    fail("a stale offer reached its source, or a selection did not end");
+}
+
+/* Drag and drop is not here: the source is cancelled, and used up. */
+static void dragged(struct wl_display *display) {
+  struct wl_data_device *device = focused(display);
+  struct wl_surface *origin = wl_compositor_create_surface(compositor),
+                    *icon = wl_compositor_create_surface(compositor);
+  wl_data_device_start_drag(device, NULL, origin, icon, 0);
+  struct wl_data_source *source = data_source("text/plain");
+  wl_data_source_set_actions(source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+  wl_data_device_start_drag(device, source, origin, icon, 0);
+  wl_surface_destroy(icon);
+  if (wl_display_roundtrip(display) < 0 || cancels != 1) {
+    fail("a drag was not cancelled");
+    return;
+  }
+  wl_data_device_start_drag(device, source, origin, NULL, 0);
+  refused(display, "a source was dragged twice");
+}
+
+static void drag_selection(struct wl_display *display) {
+  struct wl_data_device *device = focused(display);
+  struct wl_data_source *source = data_source("text/plain");
+  wl_data_source_set_actions(source, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
+  wl_data_device_set_selection(device, source, 0);
+  refused(display, "a drag source as the selection");
+}
+
+static void actions(struct wl_display *display) {
+  wl_data_source_set_actions(data_source(NULL), 0xffffffff);
+  refused(display, "unknown drag actions");
+}
+
+static void actions_twice(struct wl_display *display) {
+  struct wl_data_source *source = data_source(NULL);
+  wl_data_source_set_actions(source, 0);
+  wl_data_source_set_actions(source, 0);
+  refused(display, "drag actions set twice");
+}
+
+static void finished(struct wl_display *display) {
+  wl_data_device_set_selection(focused(display), data_source("text/plain"), 0);
+  wl_display_roundtrip(display);
+  if (!selected) {
+    fail("a selection was not offered");
+    return;
+  }
+  wl_data_offer_finish(selected);
+  refused(display, "finish on a selection");
+}
+
+static void offer_actions(struct wl_display *display) {
+  wl_data_device_set_selection(focused(display), data_source("text/plain"), 0);
+  wl_display_roundtrip(display);
+  if (!selected) {
+    fail("a selection was not offered");
+    return;
+  }
+  wl_data_offer_set_actions(selected, 1, 1);
+  refused(display, "drag actions on a selection");
+}
+
+/* Gone in odd orders: the source while it is the selection, the device before
+ * its offer, the seat before the device. */
+static void odd_order(struct wl_display *display) {
+  struct wl_data_device *device = focused(display);
+  struct wl_data_source *source = data_source("text/plain");
+  wl_data_device_set_selection(device, source, 0);
+  wl_data_source_destroy(source);
+  wl_data_device_set_selection(device, source = data_source("text/plain"), 0);
+  wl_display_roundtrip(display);
+  struct wl_data_offer *offer = selected;
+  wl_data_device_release(device);
+  wl_data_source_destroy(source);
+  device = wl_data_device_manager_get_data_device(manager, seat);
+  wl_data_device_add_listener(device, &device_listener, NULL);
+  wl_seat_release(seat);
+  wl_data_device_set_selection(device, data_source("text/plain"), 0);
+  for (int i = 0; i < 5; i++) {
+    if (wl_display_roundtrip(display) < 0) {
+      fail("destroying the clipboard in odd orders ended the client");
+      return;
+    }
+  }
+  if (offer)
+    wl_data_offer_destroy(offer);
+  wl_data_device_release(device);
+  if (wl_display_roundtrip(display) < 0 || !selected)
+    fail("a selection was lost with a seat, or a device could not go");
+}
+
+/* Another client, whose globals replace this one's. */
+static struct wl_display *another(void) {
+  struct wl_display *display = wl_display_connect(socket_path);
+  if (display) {
+    wl_registry_add_listener(wl_display_get_registry(display), &listener, NULL);
+    wl_display_roundtrip(display);
+  }
+  return display;
+}
+
+/* A paste whose source client leaves before it answers, and one whose reader
+ * leaves before the source answers. */
+static void vanishing(struct wl_display *display) {
+  (void)display;
+  struct wl_display *copier = another();
+  if (!copier)
+    return;
+  wl_data_device_set_selection(focused(copier), data_source("text/plain"), 0);
+  wl_display_roundtrip(copier);
+  struct wl_display *paster = another();
+  if (!paster)
+    return;
+  struct wl_data_device *device = focused(paster);
+  int fds[2];
+  if (!selected || pipe(fds) < 0) {
+    fail("the client with the keyboard was not offered the selection");
+    return;
+  }
+  wl_data_offer_receive(selected, "text/plain", fds[1]);
+  close(fds[1]);
+  wl_display_roundtrip(paster);
+  wl_display_disconnect(copier); /* with the pipe unread in its socket */
+  for (int i = 0; i < 100 && selected; i++) {
+    wl_display_roundtrip(paster);
+    usleep(10000);
+  }
+  char got[8];
+  if (selected || read(fds[0], got, sizeof(got)) != 0)
+    fail("the selection or its pipe stayed after the source's client left");
+  close(fds[0]);
+
+  wl_data_device_set_selection(device, data_source("text/plain"), 0);
+  wl_display_roundtrip(paster);
+  struct wl_display *reader = another();
+  if (!reader)
+    return;
+  focused(reader);
+  if (!selected || pipe(fds) < 0) {
+    fail("the reader was not offered the selection");
+    return;
+  }
+  wl_data_offer_receive(selected, "text/plain", fds[1]);
+  close(fds[1]);
+  close(fds[0]);
+  /* A client that hangs up is ended before what it sent last is read. */
+  wl_display_roundtrip(reader);
+  wl_display_disconnect(reader);
+  if (wl_display_roundtrip(paster) < 0 || sends != 1)
+    fail("a paste whose reader left did not reach the source once");
+  wl_display_disconnect(paster);
+}
+
+int main(int argc, char **argv) {
+  static void (*const attacks[])(struct wl_display *) = {
+      far,           narrow,         roles,
+      joined,        joined_popups,  shrink,
+      numbers,       nested,         popups,
+      cursors,       posing,         asking,
+      tall,          wide,           shifted,
+      huge,          negative,       planes,
+      formats,       nothing_added,  pulled,
+      minus_source,  empty_source,   half_unset,
+      half_pixels,   far_source,     empty_dest,
+      minus_dest,    huge_scale,     cached_out,
+      two_views,     orphan,         stretched,
+      odd_pixels,    constrained,    gestured,
+      mimes,         reused,         stale,
+      dragged,       drag_selection, actions,
+      actions_twice, finished,       offer_actions,
+      odd_order,     vanishing,      deep,
+      twice,         far_layers,     cut_pixel,
+      pulled_layer,  two_scales};
+  if (argc != 2)
+    return 2;
+  socket_path = argv[1];
+  for (size_t i = 0; i < sizeof(attacks) / sizeof(attacks[0]); i++) {
+    struct wl_display *display = wl_display_connect(argv[1]);
+    if (!display) {
+      fprintf(stderr, "attack %zu killed the server\n", i);
+      return 1;
+    }
+    compositor = NULL;
+    manager = NULL;
+    wl_registry_add_listener(wl_display_get_registry(display), &listener, NULL);
+    if (wl_display_roundtrip(display) < 0 || !compositor || !subcompositor ||
+        !shm || !base || !dmabuf || !viewporter || !fractional || !pixels ||
+        !constraints || !manager || !gestures)
+      return 1;
+    attacks[i](display);
+    wl_display_disconnect(display);
+  }
+  struct wl_display *display = wl_display_connect(argv[1]);
+  if (!display || wl_display_roundtrip(display) < 0) {
+    fprintf(stderr, "the last attack killed the server\n");
+    return 1;
+  }
+  wl_display_disconnect(display);
+  return failed;
+}

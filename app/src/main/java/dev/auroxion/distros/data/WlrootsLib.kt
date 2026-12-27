@@ -42,6 +42,53 @@ object WlrootsLib {
     const val BACKUP_SUFFIX = ".distros-orig"
 
     /**
+     * The libraries the shipped build itself needs, and their hashes.
+     *
+     * They travel with the app and are staged into [DIR] beside the library, which
+     * [LaunchService] already puts first on LD_LIBRARY_PATH. Without this the fork
+     * depended on the container's own copies, and a distro that bumped a soname
+     * (libdisplay-info 0.4.0 renamed .so.3 to .so.4) left the desktop unable to
+     * start at all. The closure was taken with readelf/ldd from this exact build.
+     *
+     * Two groups are deliberately not here. glibc and its friends (libc, libm,
+     * libdl, libpthread, the loader) must be the container's: a second libc
+     * against another loader and kernel is a worse failure than a missing
+     * library. And the GPU stack (libEGL, libGLESv2, libgbm, libvulkan) has to
+     * match the container's mesa and the driver the VirGL server renders
+     * through. Neither group can produce the soname break this list exists to
+     * prevent, because their sonames are stable.
+     */
+    private val DEPS: List<Pair<String, String>> = listOf(
+        "libXau.so.6" to "5a4189928b6120f56da662135ec4aabdd9dd5e0518b3bfc3e8c88862eca888e4",
+        "libXdmcp.so.6" to "595c501f2733a4f3f5fe7cb163a483c7e9e0c9f6ae6f1444b5e836cc07c62d2b",
+        "libdisplay-info.so.4" to "9fd88d9cdb83d41be3cfdbdf9f30a2820aac833a526e4b1f21cd6e75d0af14a3",
+        "libdrm.so.2" to "577b7f91548736b4442963cd2c5e7dd0b970fc7553267f63feda024a05985a06",
+        "libevdev.so.2" to "32166827b4a67e51857877f60563044713212f21e434ec4342f0eff747946609",
+        "libinput.so.10" to "67efedd2c206f1657dd32420d50af711182a1f21fb2b6abf02191f21ccf04590",
+        "libliftoff.so.0" to "33755cc7d767672db14b3499ec70a8ee8983912c423faec583d514aed24dbe44",
+        "libmtdev.so.1" to "0e9b733416c0b6e185801fa0cb52650a8081e40c100c7bd2af4cdb7a77b5b209",
+        "libpixman-1.so.0" to "324f49126fc439ede8e76467d605d74b92bcb558e332fa8ebdde6fd21b7efbd7",
+        "libseat.so.1" to "b1643df684654f0fb9a3554275826918177b23d94e0be9e5d40c058202b801f6",
+        "libudev.so.1" to "82273a70964044f93a601509d8678024b20a34533158e8f99d3278820b6b0fd6",
+        "libwacom.so.9" to "8d7c9ad60c384dedc972883cf93c786566fc1c9b2eacdd1b930cc6b5eda19ed2",
+        "libwayland-client.so.0" to "1fb2f904c2d281dfca764afb9956bdffd5fae40ad4a9ca9fe916c3a10fe575a6",
+        "libwayland-server.so.0" to "1f4891b023ad4cd2d7fe2b44f8311bc54a9a125cb6b109c3a54a372caf02188b",
+        "libxcb-composite.so.0" to "f0cbba98e1e5ea9de5f4fcfc6abf4800da804986085fd0b0894b1fbd2ed8ae01",
+        "libxcb-dri3.so.0" to "d636bd13443760d7169b92bcaf3e1a451e84ad2620c74d3994a296111cd2ab16",
+        "libxcb-icccm.so.4" to "96108fc8b12700d2b747ed065d7f6c2bd2659a6ab676f5eb66eb0b8a8fbfb4dc",
+        "libxcb-present.so.0" to "2191f426cd9ae74cd6217a077386dc5a263f31adc46f045320c11f1f80d42c81",
+        "libxcb-render-util.so.0" to "860917e2cf7d6d4bf56712baebff7c48e657a394d47c3f5f05248d6ef0a6e930",
+        "libxcb-render.so.0" to "5b1ef1828f46833b1424008dee84f0e26cec805f14cf851f209f3625b005f07d",
+        "libxcb-shm.so.0" to "183d0f4b9a6ee5d93d0fa8cfd9093b285553cd1c1a290cf910e657e4229dfcc3",
+        "libxcb-xfixes.so.0" to "8f8576fc66e42264b9190dc31d430a15c86a6196a1b2875b0e86e962db16b37f",
+        "libxcb.so.1" to "b2080a5d6278cf30d9226311cdd8e81e090b48f9e7bcd4fac5a8b8024a5bd73f",
+        "libxkbcommon.so.0" to "8536bcf69be11d486f5760d60df88b45761163bc709ce6d289288ec5fc48c969",
+    )
+
+    /** Where the libraries above are carried in the app's assets. */
+    private const val DEPS_ASSET = "wlroots/lib"
+
+    /**
      * How much of the asset is read, and sent, at a time. One chunk is one short shell
      * argument: 64 KB of bytes becomes about 87 KB of base64, which is the whole of
      * this transfer's memory cost, whatever the size of the library.
@@ -72,7 +119,11 @@ object WlrootsLib {
             )
 
         val packaged = replacePackaged(name)
-        return Ensure(listOf(side, packaged).filter { it.isNotBlank() }.joinToString("\n"))
+        val libs = stageDeps(name, context)
+        if (libs.startsWith("the libraries")) {
+            return Ensure(listOf(side, packaged, libs).filter { it.isNotBlank() }.joinToString("\n"), failed = true)
+        }
+        return Ensure(listOf(side, packaged, libs).filter { it.isNotBlank() }.joinToString("\n"))
     }
 
     /**
@@ -382,6 +433,106 @@ echo "__ENDLIVE__"
         Journal.record("wlroots dependencies for '$name'", if (missing.isEmpty()) 0 else 1, deps)
         return loaded + "\n" + deps
     }
+
+    /**
+     * Puts the fork's own libraries beside it, once.
+     *
+     * The same road as the library itself: the app's cache, then a directory the
+     * container already has mounted, then a copy inside. Every file is hashed in
+     * the app and again inside the container; a mismatch leaves the directory as
+     * it was and stops the launch rather than starting a desktop that cannot load.
+     */
+    private suspend fun stageDeps(name: String, context: Context): String {
+        val cache = java.io.File(context.cacheDir, "wlroots-libs")
+        if (!cache.isDirectory && !cache.mkdirs()) {
+            return "the libraries: this app's cache could not hold them, so nothing was changed"
+        }
+        for ((file, hash) in DEPS) {
+            val out = java.io.File(cache, file)
+            if (out.length() > 0 && sha256Of(out) == hash) continue
+            runCatching {
+                context.assets.open("$DEPS_ASSET/$file").use { input ->
+                    java.io.FileOutputStream(out).use { o -> input.copyTo(o) }
+                }
+            }.onFailure {
+                return "the libraries: $file could not be read out of the app's storage, so nothing was changed"
+            }
+            if (sha256Of(out) != hash) {
+                return "the libraries: $file does not hash to what this build expects, so nothing was changed"
+            }
+        }
+
+        val bridges = listOf(
+            VirglServer.SHARED_HOST_DIR to VirglServer.SHARED_GUEST_DIR,
+            Zy.GUEST to "/run/zygone",
+        )
+        val seen = Shell.quiet(
+            "${Ds.BIN} --name='$name' run 'for d in ${bridges.joinToString(" ") { it.second }}; do " +
+                "test -d \$d && echo __DIR__\$d; done'",
+            30_000,
+        ).output.lines().filter { it.contains("__DIR__") }
+            .map { it.substringAfter("__DIR__").trim() }
+
+        for ((hostDir, guestDir) in bridges) {
+            if (guestDir !in seen) continue
+            val hostLibs = "$hostDir/wlroots-libs"
+            val copied = Shell.quiet(
+                "mkdir -p '$hostLibs' && cp -f '${cache.path}'/*.so* '$hostLibs'/ && chmod 0644 '$hostLibs'/* && " +
+                    "cd '$hostLibs' && sha256sum *.so* | sort",
+                120_000,
+            ).output
+            if (!hashesMatch(copied)) {
+                return "the libraries could not be placed at $hostLibs (${copied.trim().take(120)}), so nothing was changed"
+            }
+            val names = DEPS.joinToString(" ") { it.first }
+            val inside = Shell.quiet(
+                "${Ds.BIN} --name='$name' run 'mkdir -p $DIR && chmod 755 $DIR && " +
+                    "cp -f $guestDir/wlroots-libs/* $DIR/ && cd $DIR && sha256sum $names | sort'",
+                180_000,
+            ).output
+            if (!hashesMatch(inside)) {
+                return "the libraries that arrived in $DIR do not all hash to what this build expects, so the launch stops here"
+            }
+            Journal.record(
+                "wlroots libraries for '$name'",
+                0,
+                "${DEPS.size} libraries are in $DIR beside the fork, hashed on both sides. The container's own " +
+                    "versions of them no longer matter, which is what keeps a distro update from breaking the shell.",
+            )
+            return "wlroots: ${DEPS.size} of its own libraries staged in $DIR, hashed on both sides."
+        }
+
+        Journal.record(
+            "wlroots libraries for '$name'",
+            1,
+            "no shared directory is mounted in the container, so the fork's libraries could not be handed over",
+        )
+        return "the libraries: no shared directory is mounted in the container, so they could not be handed over"
+    }
+
+    /** Whether every line of sha256sum output matches [DEPS]. */
+    private fun hashesMatch(output: String): Boolean {
+        val seen = mutableMapOf<String, String>()
+        for (line in output.lines()) {
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size < 2 || parts[0].length != 64) continue
+            seen[parts[1].substringAfterLast('/')] = parts[0]
+        }
+        return DEPS.all { (file, hash) -> seen[file] == hash }
+    }
+
+    private fun sha256Of(file: java.io.File): String = runCatching {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(CHUNK)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrDefault("")
 
     /** The sha256 of one file inside the container, or empty when it is not there. */
     private suspend fun sha256In(name: String, path: String): String =
