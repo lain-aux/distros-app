@@ -834,8 +834,16 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
             append("\n")
         }
         // The starter is its own file so that no "$!" has to survive the trip.
+        // The desktop runs inside a subshell that writes its own exit status when it
+        // ends. Without that, a compositor that dies without a word leaves the app
+        // knowing only "dead": no code, no signal, no reason. The pid in the pid file
+        // is the subshell's, so the alive checks keep working, and a signal arrives
+        // as 128+signal, which is written out as a number of its own.
         val starter = "#!/bin/sh\n" +
-            "nohup /tmp/zygone-desktop.sh >/tmp/zygone-desktop.log 2>&1 &\n" +
+            "rm -f /tmp/zygone-desktop.exit\n" +
+            "( /tmp/zygone-desktop.sh >/tmp/zygone-desktop.log 2>&1; st=\$?; " +
+            "{ echo \"code=\$st\"; [ \"\$st\" -gt 128 ] && echo \"signal=\$((st-128))\"; " +
+            "echo \"at=\$(date +%s)\"; } > /tmp/zygone-desktop.exit ) &\n" +
             "echo \$! > /tmp/zygone-desktop.pid\n" +
             "sleep 1\n" +
             "cat /tmp/zygone-desktop.pid 2>/dev/null\n" +
@@ -886,6 +894,25 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
      * the signal when the log says a child was killed. "No desktop connected" is not
      * a report anybody can act on.
      */
+    /** How the desktop ended: its exit code, and the signal if it was killed. */
+    suspend fun exitStatus(name: String): String? {
+        val out = Shell.su("${Ds.BIN} --name='$name' run 'cat /tmp/zygone-desktop.exit 2>/dev/null'", 20_000)
+            .output.trim()
+        if (out.isBlank()) return null
+        val code = Regex("code=(-?[0-9]+)").find(out)?.groupValues?.get(1)
+        val signal = Regex("signal=([0-9]+)").find(out)?.groupValues?.get(1)
+        val names = mapOf(
+            "4" to "SIGILL", "6" to "SIGABRT", "7" to "SIGBUS", "8" to "SIGFPE",
+            "9" to "SIGKILL", "11" to "SIGSEGV", "13" to "SIGPIPE", "15" to "SIGTERM",
+        )
+        return when {
+            signal != null -> "exit status $code, killed by signal $signal" +
+                (names[signal]?.let { " ($it)" } ?: "")
+            code != null -> "exit status $code"
+            else -> out.lines().firstOrNull()
+        }
+    }
+
     suspend fun deathReason(name: String): String {
         val log = logTail(name, 200)
         if (log.isBlank()) return "it left no log"

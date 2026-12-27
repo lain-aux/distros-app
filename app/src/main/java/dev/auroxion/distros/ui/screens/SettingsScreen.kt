@@ -266,6 +266,22 @@ fun SettingsScreen(env: NavEnv) {
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
+                    Text("wlroots debug log for the next launch", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Off by default. When on, the desktop is started with WLR_DEBUG=1, so its log carries the swapchain, commit and present lines. Turn it off again after the run you want to read.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = settings.wlrDebug,
+                    onCheckedChange = { vm.setWlrDebug(it) },
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
                     Text("Keep zygone up to date", style = MaterialTheme.typography.titleSmall)
                     Text(
                         "Off, and not available: the app carries its own zygone, and nothing replaces the program at /data/local/zygone/bin/zygone. Put a different one there by hand and the app reports it rather than overwriting it.",

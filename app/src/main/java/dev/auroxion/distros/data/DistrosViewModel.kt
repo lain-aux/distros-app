@@ -69,6 +69,8 @@ data class Settings(
     val desktopChoice: String = Desktops.PHOSH,
     /** Off by default: a launch shows what it is doing, not every stage. */
     val showLaunchDetails: Boolean = false,
+    /** Off by default: one launch at a time can run with wlroots' own debug log. */
+    val wlrDebug: Boolean = false,
     /** Off by default: the layout gallery is a developer tool, not a feature. */
     val developerPreviews: Boolean = false,
     /** Which Droidspaces binary the app speaks to. */
@@ -122,6 +124,7 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
             replaceDesktopByDefault = SafePrefs.bool(prefs, "replace_desktop", false),
             desktopChoice = SafePrefs.string(prefs, "desktop_choice") ?: Desktops.PHOSH,
             showLaunchDetails = SafePrefs.bool(prefs, "show_launch_details", false),
+            wlrDebug = SafePrefs.bool(prefs, "wlr_debug", false),
             developerPreviews = SafePrefs.bool(prefs, "developer_previews", false),
             dsSource = SafePrefs.string(prefs, "ds_source") ?: DsSource.Mode.Installed.id,
             dsDir = SafePrefs.string(prefs, "ds_dir") ?: DsSource.DEFAULT_DIR,
@@ -193,6 +196,12 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
                 daemonRunning = status.daemonRunning,
             )
         }
+    }
+
+    /** wlroots' own debug log for the next launch, and only for launches. */
+    fun setWlrDebug(enabled: Boolean) {
+        prefs.edit().putBoolean("wlr_debug", enabled).apply()
+        _settings.value = _settings.value.copy(wlrDebug = enabled)
     }
 
     /** Updates are off: the app carries its own zygone and never replaces it. */

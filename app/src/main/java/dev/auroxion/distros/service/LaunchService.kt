@@ -680,6 +680,13 @@ class LaunchService : Service() {
                 if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.Software &&
                     plan.wlroots && plan.command != null
                 ) {
+                    if (dev.auroxion.distros.data.SafePrefs.bool(prefs, "wlr_debug", false)) {
+                        // One launch at a time, off by default: wlroots then prints its
+                        // swapchain, commit and present lines, which is the only way to
+                        // see what the compositor did with the frames.
+                        plan = plan.copy(env = plan.env + ("WLR_DEBUG" to "1"))
+                        Journal.record("WLR_DEBUG=1 for '$name'", 0, "the debug switch is on, so this launch's wlroots log is verbose")
+                    }
                     if (plan.needsGles2) {
                         plan = plan.copy(
                             env = plan.env + ("WLR_RENDERER" to "gles2") + ("WLR_RENDERER_FORCE_SOFTWARE" to "1"),
@@ -954,7 +961,8 @@ class LaunchService : Service() {
                         // file, so one check covers all of them.
                         seconds >= 6 && seconds % 6 == 0L &&
                             !runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true) ->
-                            "The desktop exited: " + DesktopLauncher.deathReason(name)
+                            "The desktop exited (" + (runCatching { DesktopLauncher.exitStatus(name) }.getOrNull()
+                                ?: "no exit status was written") + "): " + DesktopLauncher.deathReason(name)
                         else -> ""
                     }
                     if (ended.isNotEmpty()) break
