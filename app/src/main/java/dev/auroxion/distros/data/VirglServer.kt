@@ -59,6 +59,7 @@ object VirglServer {
     data class State(
         val phase: Phase = Phase.NotRunning,
         val pid: String = "",
+        val exe: String = "",
         val ours: Boolean = false,
         val termux: Boolean = false,
         val socket: Boolean = false,
@@ -181,6 +182,7 @@ object VirglServer {
         return State(
             phase = phase,
             pid = ours.ifBlank { termux },
+            exe = listenerExe,
             ours = ours.isNotBlank() || listenerIsOurs,
             termux = listenerIsTermux,
             socket = socket,
@@ -261,7 +263,26 @@ object VirglServer {
         .output.lines().filterNot { it.startsWith("__") }.joinToString("\n").trim()
 
     suspend fun ensureRunning(context: Context, waitMs: Int = 8_000): State {
-        val now = state(context)
+        var now = state(context)
+        // A server still running from an earlier install of this app is not this
+        // build: its binary and its environment are the old ones, so a launch would
+        // test yesterday's server and report it as today's. It is replaced.
+        if (now.phase == Phase.Listening && now.ours && now.exe.isNotBlank() &&
+            now.exe != binaryPath(context)
+        ) {
+            Shell.su(
+                "pkill -f '$MATCH' 2>/dev/null; i=0; while pgrep -f '$MATCH' >/dev/null 2>&1 && [ \$i -lt 25 ]; do sleep 0.2; i=\$((i+1)); done; " +
+                    "rm -f '$SOCKET'",
+                20_000,
+            )
+            Journal.record(
+                "VirGL server: replaced the server of an earlier install",
+                0,
+                "it was running " + now.exe + ", this build runs " + binaryPath(context) +
+                    "; it was stopped and $SOCKET cleared before starting a fresh one",
+            )
+            now = state(context)
+        }
         if (now.phase == Phase.Listening) return now
         if (now.phase == Phase.Missing) return now
 
@@ -306,7 +327,14 @@ object VirglServer {
                 "ln -sfn /system/lib64/libEGL.so \"\$EGLDIR/libEGL.so.1\"; " +
                 "ln -sfn /system/lib64/libGLESv2.so \"\$EGLDIR/libGLESv2.so.2\"; " +
                 "ln -sfn /system/lib64/libGLESv1_CM.so \"\$EGLDIR/libGLESv1_CM.so.1\"; " +
-                "export TMPDIR='$SOCKET_DIR' HOME='$SOCKET_DIR' " +
+                // The vtest server's GLES mode, and it has to be the environment:
+                // upstream reads VTEST_USE_GLES and overwrites its own --use-gles flag
+                // with it, so the flag alone does nothing. Without it the server asks
+                // EGL for EGL_OPENGL_API and an EGL_OPENGL_BIT config, which Android's
+                // driver cannot give; with it, it asks for OpenGL ES 2 and gets the
+                // configs the phone actually has.
+                "export VTEST_USE_GLES=1 " +
+                "TMPDIR='$SOCKET_DIR' HOME='$SOCKET_DIR' " +
                 "LD_LIBRARY_PATH='$libDir':\"\$EGLDIR\":/system/lib64:/vendor/lib64:/vendor/lib64/egl && " +
                 ": > $LOG && " +
                 // setsid where the phone has it: the server has to outlive the shell
