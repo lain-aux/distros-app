@@ -419,7 +419,7 @@ fun SettingsScreen(env: NavEnv) {
                     "(upstream: gitlab.freedesktop.org/virgl/virglrenderer). " +
                     "The change: no distribution prefix in the binary and no ANGLE branch to one, so EGL " +
                     "and GLES come from Android's own libraries. Server sha256 " +
-                    "62475e01bb4aba1f1ab5d5d84e61915e47d62fbdb742ff4a149ead3c84ef1d48.",
+                    "282ea2b79c8bc534136d3ec29f40f2d981d8c1d7eece611d646dcccb28bc5551.",
             )
 
             Text(
