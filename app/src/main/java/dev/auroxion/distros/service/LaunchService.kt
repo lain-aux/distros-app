@@ -1072,7 +1072,7 @@ class LaunchService : Service() {
                         (if (ownershipNote.isBlank()) "" else "\n$ownershipNote") +
                         "\n$sandboxNote" +
                         (if (desktopLog.isBlank()) "" else "\nIts own log:\n$desktopLog") +
-                        (if (plan.wlroots) "\n" + WlrootsLib.evidence(name, plan.command) else "")
+                        (if (plan.wlroots) "\n" + WlrootsLib.evidence(name, plan.command) + "\n" + WlrootsLib.shmReport(name) else "")
                 }
             }
         }
