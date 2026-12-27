@@ -1331,56 +1331,61 @@ class LaunchService : Service() {
         // Beside the socket the app already binds into the container, so nothing has
         // to be pushed through a command line.
         Shell.su("cp '$staged' '$shared/distros-connect' && chmod 0755 '$shared/distros-connect'", 15_000)
-        val run = if (user.isBlank() || user == "root") "/tmp/.distros-connect $guest"
-        else "su $user -s /bin/sh -c \"/tmp/.distros-connect $guest\""
-        // The copy's source is the guest path of the directory the app binds in, not
-        // the host path: inside the container the host path does not exist, and the
-        // first version of this hid that behind a redirect. Nothing here is silenced,
-        // and the staging is read back before anything is asked of the socket.
         val guestDir = dev.auroxion.distros.data.VirglServer.SHARED_GUEST_DIR
+        val asUser = if (user.isBlank() || user == "root") "" else "su $user -s /bin/sh -c "
+        fun asUserCmd(inner: String): String =
+            if (asUser.isBlank()) inner else asUser + "\"" + inner + "\""
+        // The copy reads from the guest path of the directory the app binds in: the host
+        // path does not exist inside the container. The mode is set for everyone, not
+        // 700: 700 leaves the file executable by root alone, which is what made the
+        // first version fail with "Permission denied" as the desktop's user. Both are
+        // read back before the socket is asked anything.
         val out = Shell.su(
             "${Ds.BIN} --name='$name' run 'cp $guestDir/distros-connect /tmp/.distros-connect; " +
-                "chmod 700 /tmp/.distros-connect; " +
-                "if [ -x /tmp/.distros-connect ]; then echo __STAGED__ok; " +
-                "else echo __STAGED__missing; ls -l $guestDir 2>&1 | head -n 3; fi; " +
-                "$run 2>&1; " +
+                "chmod 0755 /tmp/.distros-connect; " +
+                "ls -l /tmp/.distros-connect 2>&1 | head -n 1; " +
+                "echo __X__\$(" + asUserCmd("test -x /tmp/.distros-connect && echo yes || echo no") + "); " +
+                asUserCmd("/tmp/.distros-connect $guest") + " 2>&1; " +
                 "echo __MODE__\$(ls -l $guest 2>&1 | head -n 1)'",
             25_000,
         ).output
-        val reached = out.contains("__STAGED__ok")
-        if (!reached) {
-            Journal.record(
-                "virgl connect as '$user' for '$name'",
-                1,
-                "the helper did not reach /tmp in the container, so the connect was not attempted · " +
-                    out.take(400),
-            )
-            return "The connect test did not run: its helper did not reach the container."
-        }
+        val executable = out.contains("__X__yes")
         val answer = out.lines().firstOrNull {
             it.startsWith("connect ok") || it.startsWith("connect refused")
         }?.trim().orEmpty()
         val mode = out.lines().firstOrNull { it.startsWith("__MODE__") }
             ?.removePrefix("__MODE__")?.trim().orEmpty()
-        if (answer.isEmpty()) {
-            Journal.record(
-                "virgl connect as '$user' for '$name'",
-                1,
-                "the test printed no answer · " + out.take(400),
-            )
-            return "The connect test as $user printed no answer."
-        }
-        val ok = answer.startsWith("connect ok")
+        val refusedByUser = !executable || answer.isEmpty()
         Journal.record(
             "virgl connect as '$user' for '$name'",
-            if (ok) 0 else 1,
-            answer + (if (mode.isBlank()) "" else " · $guest is $mode") +
-                (if (ok) "" else " · the desktop's own client fails here, before any protocol talk"),
+            if (answer.startsWith("connect ok")) 0 else 1,
+            when {
+                !executable ->
+                    "the helper is in the container but not executable by $user, so the connect was not attempted · " +
+                        out.take(400)
+                answer.isEmpty() -> "the test printed no answer · " + out.take(400)
+                else -> answer + (if (mode.isBlank()) "" else " · $guest is $mode") +
+                    (if (answer.startsWith("connect ok")) "" else
+                        " · the desktop's own client fails here, before any protocol talk")
+            },
         )
-        // The server's own words, read after a client has been and gone. A connect
-        // alone makes it accept and initialise its renderer, so whatever it said about
-        // that is in the file by now; stderr is unbuffered, so a message it wrote is
-        // there even though the process is still running.
+        // EACCES is the one errno that needs a second answer: a mode that allows it and
+        // a connect that is still refused means the label, not the permission bits, and
+        // the kernel's own record is the only thing worth reporting then.
+        if (answer.contains("errno=13")) {
+            val avc = runCatching { Shell.su("dmesg 2>/dev/null | grep -i avc | tail -n 5", 15_000) }
+                .getOrNull()?.output?.trim().orEmpty()
+            Journal.record(
+                "avc after a refused connect for '$name'",
+                if (avc.isBlank()) 1 else 0,
+                if (avc.isBlank()) "a connect as $user was refused with EACCES and dmesg has no avc line"
+                else avc.take(700),
+            )
+        }
+        // The server's own words, read after a client has been and gone. This runs
+        // whether or not the client got an answer: a connect alone makes the server
+        // accept and initialise its renderer, and its stderr is unbuffered, so
+        // anything it said about that is in the file while the process still runs.
         val log = runCatching { dev.auroxion.distros.data.VirglServer.logTail() }.getOrDefault("")
         val alive = runCatching { dev.auroxion.distros.data.VirglServer.state(applicationContext) }
             .getOrNull()?.phase?.name.orEmpty()
@@ -1390,8 +1395,11 @@ class LaunchService : Service() {
             (if (log.isBlank()) "it printed nothing" else log.take(700)) +
                 " · server state " + alive.ifBlank { "unknown" },
         )
-        return if (ok) "The socket answered a connect as $user."
-        else "The socket refused a connect as $user ($answer), so this desktop cannot reach the VirGL server."
+        return when {
+            refusedByUser -> "The connect test as $user did not run: the helper was not executable there."
+            answer.startsWith("connect ok") -> "The socket answered a connect as $user."
+            else -> "The socket refused a connect as $user ($answer), so this desktop cannot reach the VirGL server."
+        }
     }
 
     private suspend fun journalRenderer(name: String) {
