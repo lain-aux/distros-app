@@ -271,7 +271,20 @@ object VirglServer {
         // it is the one the app binds into the container.
         val first = Shell.su(
             "mkdir -p '$SHARED_HOST_DIR' && chmod 0777 '$SHARED_HOST_DIR' && rm -f '$SOCKET' && " +
-                "cd '$libDir' && export TMPDIR='$SOCKET_DIR' HOME='$SOCKET_DIR' LD_LIBRARY_PATH='$libDir' && " +
+                "cd '$libDir' && " +
+                // Android's own libEGL and libGLESv2, under the names epoxy asks for.
+                // libvirglrenderer.so has no NEEDED libEGL: it dlopens libEGL.so.1 and
+                // libGLESv2.so.2, and Android calls them libEGL.so and libGLESv2.so, so
+                // a name-only search finds nothing. The symlinks live in the app's own
+                // directory, which is on the path below, and point at the system
+                // libraries the vendor driver backs: the phone's own driver is what
+                // virgl should expose, so it is tried before any second GL stack.
+                "EGLDIR='$SOCKET_DIR/egl'; mkdir -p \"\$EGLDIR\"; " +
+                "ln -sfn /system/lib64/libEGL.so \"\$EGLDIR/libEGL.so.1\"; " +
+                "ln -sfn /system/lib64/libGLESv2.so \"\$EGLDIR/libGLESv2.so.2\"; " +
+                "ln -sfn /system/lib64/libGLESv1_CM.so \"\$EGLDIR/libGLESv1_CM.so.1\"; " +
+                "export TMPDIR='$SOCKET_DIR' HOME='$SOCKET_DIR' " +
+                "LD_LIBRARY_PATH='$libDir':\"\$EGLDIR\":/system/lib64:/vendor/lib64:/vendor/lib64/egl && " +
                 ": > $LOG && " +
                 // setsid where the phone has it: the server has to outlive the shell
                 // that starts it, and nohup alone leaves it in the su session's
@@ -291,6 +304,8 @@ object VirglServer {
                 "else echo __CHMODFAIL__\$(cat $SOCKET_DIR/.chmod.err 2>/dev/null); fi; fi; " +
                 "p=\$(cat /data/local/tmp/distros-virgl.pid 2>/dev/null); " +
                 "if [ -n \"\$p\" ] && kill -0 \"\$p\" 2>/dev/null; then echo __ALIVE__yes; else echo __ALIVE__no; fi; " +
+                "echo __EGLSYMS__\$(ls -l \"\$EGLDIR\" 2>&1 | awk '{print \$9, \$10, \$11}' | tr '\\n' ' '); " +
+                "echo __LDD__\$(ldd '$bin' 2>&1 | tr '\\n' ' ' | cut -c1-300); " +
                 "echo __LOG__; head -n 20 $LOG 2>/dev/null",
             waitMs.toLong() + 20_000,
         )
@@ -302,6 +317,18 @@ object VirglServer {
                 ?.removePrefix("__SOCKMODE__")?.trim().orEmpty()
             val refused = first.output.lines().firstOrNull { it.startsWith("__CHMODFAIL__") }
                 ?.removePrefix("__CHMODFAIL__")?.trim().orEmpty()
+            // Which libraries the server actually got, never inferred again: the names
+            // epoxy resolves for EGL, and what the linker says about the binary.
+            val eglSyms = first.output.lines().firstOrNull { it.startsWith("__EGLSYMS__") }
+                ?.removePrefix("__EGLSYMS__")?.trim().orEmpty()
+            val ldd = first.output.lines().firstOrNull { it.startsWith("__LDD__") }
+                ?.removePrefix("__LDD__")?.trim().orEmpty()
+            Journal.record(
+                "VirGL server libraries",
+                if (eglSyms.isBlank()) 1 else 0,
+                (if (eglSyms.isBlank()) "the EGL names were not read" else "EGL names: $eglSyms") +
+                    (if (ldd.isBlank()) "" else " · ldd: $ldd"),
+            )
             Journal.record(
                 "VirGL socket opened for every user",
                 if (refused.isNotEmpty()) 1 else 0,
