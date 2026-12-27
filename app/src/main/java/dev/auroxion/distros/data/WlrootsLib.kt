@@ -49,17 +49,30 @@ object WlrootsLib {
     private const val CHUNK = 64 * 1024
 
     /**
+     * The chunk used when the payload has to travel as shell arguments. The daemon
+     * that runs a command in a container answers "bad request" to a long one, so this
+     * stays small enough that the argument is never the problem.
+     */
+    private const val SMALL_CHUNK = 6 * 1024
+
+    /**
      * Puts the library in place, once, and says what it found and what it did.
      *
      * Nothing is rewritten on a relaunch: a container that already carries this build
      * in both places is left alone, and the backup is never taken twice.
      */
-    suspend fun ensure(name: String, context: Context): String {
+    data class Ensure(val note: String, val failed: Boolean = false)
+
+    suspend fun ensure(name: String, context: Context): Ensure {
         val side = installSide(name, context)
-            ?: return "wlroots: the library could not be put in place, so this desktop uses the container's own wlroots."
+            ?: return Ensure(
+                "wlroots: the library could not be put into the container, so this launch stops here rather than " +
+                    "starting a desktop with a renderer that cannot work. Nothing in the container was changed.",
+                failed = true,
+            )
 
         val packaged = replacePackaged(name)
-        return listOf(side, packaged).filter { it.isNotBlank() }.joinToString("\n")
+        return Ensure(listOf(side, packaged).filter { it.isNotBlank() }.joinToString("\n"))
     }
 
     /**
@@ -76,35 +89,115 @@ object WlrootsLib {
             Journal.record("wlroots library for '$name'", 1, pushed)
             return null
         }
-        Journal.record(
-            "wlroots library for '$name'",
-            0,
-            "$FILE is in place, sha256 $SHA256, out of this app's own assets",
-        )
         return "wlroots: this app's own copy is in place at $FILE"
     }
 
     /**
-     * Streams the copy this app carries into the container and renames it into place.
+     * Puts the copy this app carries where the container can read it, and renames it
+     * into place there.
      *
-     * Nothing bigger than one chunk is ever held: the asset is read a chunk at a time
-     * from the AssetManager and each chunk goes over as its own short argument, so the
-     * whole library is never in memory, never a byte array of its own, and never in
-     * the journal. The bytes land in `<target>.distros-new` beside the target, are
-     * checked by sha256 there, and only then are renamed over it: a process killed
-     * mid-copy, or a failed chunk, leaves the file that was there untouched.
+     * Two transports, and neither is a long shell argument. `droidspaces run` is
+     * spoken to a daemon that answers "bad request" to a command line above its own
+     * limit, which is what a base64 chunk of a library is: the first attempt moved
+     * zero bytes and said so. So:
      *
+     *  1. the directory this app already binds into the container for VirGL
+     *     (/data/local/tmp/distros-virgl, seen inside as /var/lib/distros-virgl) is
+     *     written directly from the AssetManager by the app itself, a few KB at a
+     *     time, and the container copies the file from there;
+     *  2. if that directory is not mounted, the same stream goes in as small base64
+     *     chunks, sized to stay far below the daemon's limit.
+     *
+     * Either way the bytes land in `<target>.distros-new`, are hashed there against
+     * the hash of the build this app ships, and only then renamed over the target.
      * Returns null when the file is in place and matches, or what went wrong.
      */
     private suspend fun push(name: String, target: String, context: Context): String? {
         val staged = "$target.distros-new"
         val stream = runCatching { context.assets.open(ASSET) }.getOrNull()
             ?: return "the copy this app carries is missing from this install, so nothing was written"
+
         Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged.b64 $staged'", 30_000)
-        var sent = 0L
+
+        // 1. Through the shared directory, when it is mounted in the container.
+        val hostCopy = java.io.File(VirglServer.SHARED_HOST_DIR, "libwlroots-0.20.so")
+        val shared = Shell.quiet(
+            "mkdir -p '${VirglServer.SHARED_HOST_DIR}' && chmod 0777 '${VirglServer.SHARED_HOST_DIR}' && " +
+                "${Ds.BIN} --name='$name' run 'test -d ${VirglServer.SHARED_GUEST_DIR} && echo __SHARED__yes'",
+            30_000,
+        ).output.contains("__SHARED__yes")
+
+        if (shared) {
+            val written = runCatching {
+                java.io.FileOutputStream(hostCopy).use { out ->
+                    val buffer = ByteArray(CHUNK)
+                    var total = 0L
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        total += read
+                    }
+                    total
+                }
+            }.getOrNull()
+            if (written == null || written <= 0) {
+                // The app itself may not be allowed to write there (an app's own
+                // SELinux domain does not always reach /data/local/tmp), so this is a
+                // transport that did not work, not a failure: the chunked path below
+                // is tried instead.
+                Journal.record(
+                    "wlroots library for '$name'",
+                    0,
+                    "${hostCopy.path} could not be written from the app, so the copy goes in as chunks instead",
+                )
+                hostCopy.delete()
+                return pushChunks(name, target, context)
+            }
+            hostCopy.setReadable(true, false)
+            val finish = Shell.quiet(
+                "${Ds.BIN} --name='$name' run 'cp -f ${VirglServer.SHARED_GUEST_DIR}/libwlroots-0.20.so $staged && " +
+                    "chmod 644 $staged && sha256sum $staged | cut -d\" \" -f1'",
+                120_000,
+            )
+            val got = firstHash(finish.output)
+            if (got != SHA256) {
+                Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged'", 30_000)
+                Journal.record(
+                    "wlroots library for '$name'",
+                    1,
+                    "the copy the container read from ${VirglServer.SHARED_GUEST_DIR} hashes to " +
+                        "${got.ifBlank { "nothing" }}, not $SHA256, so nothing was changed",
+                )
+                return "the copy that arrived hashes to ${got.ifBlank { "nothing" }}, not $SHA256, so nothing was changed"
+            }
+            val move = Shell.quiet("${Ds.BIN} --name='$name' run 'mv -f $staged $target && echo __MOVED__'", 30_000)
+            if (!move.output.contains("__MOVED__")) {
+                Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged'", 30_000)
+                return "the checked copy could not be renamed to $target (${move.output.trim().take(120)}), so nothing was changed"
+            }
+            Journal.record(
+                "wlroots library for '$name'",
+                0,
+                "$target is in place, sha256 $SHA256, streamed through ${VirglServer.SHARED_HOST_DIR} into the container " +
+                    "and checked there against this app's own hash",
+            )
+            return null
+        }
+
+        // The directory is not mounted in the container, so the chunks are the way in.
+        return pushChunks(name, target, context)
+    }
+
+    /** The fallback transport: small base64 chunks, small enough for the daemon. */
+    private suspend fun pushChunks(name: String, target: String, context: Context): String? {
+        val staged = "$target.distros-new"
+        val stream = runCatching { context.assets.open(ASSET) }.getOrNull()
+            ?: return "the copy this app carries is missing from this install, so nothing was written"
+        Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged.b64 $staged'", 30_000)
         try {
             stream.use { input ->
-                val buffer = ByteArray(CHUNK)
+                val buffer = ByteArray(SMALL_CHUNK)
                 while (true) {
                     var filled = 0
                     while (filled < buffer.size) {
@@ -123,9 +216,8 @@ object WlrootsLib {
                     )
                     if (!r.ok) {
                         Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged.b64 $staged'", 30_000)
-                        return "pushing the library stopped after $sent bytes (${r.output.take(120)}), so nothing was changed"
+                        return "pushing the library stopped (${r.output.take(120)}), so nothing was changed"
                     }
-                    sent += filled
                     if (filled < buffer.size) break
                 }
             }
@@ -137,10 +229,14 @@ object WlrootsLib {
                 "chmod 644 $staged && sha256sum $staged | cut -d\" \" -f1'",
             120_000,
         )
-        val got = finish.output.lines().map { it.trim() }
-            .firstOrNull { it.length == 64 && it.all { c -> c.isDigit() || c in 'a'..'f' } }.orEmpty()
+        val got = firstHash(finish.output)
         if (got != SHA256) {
             Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged'", 30_000)
+            Journal.record(
+                "wlroots library for '$name'",
+                1,
+                "the copy that arrived hashes to ${got.ifBlank { "nothing" }}, not $SHA256, so nothing was changed",
+            )
             return "the copy that arrived hashes to ${got.ifBlank { "nothing" }}, not $SHA256, so nothing was changed"
         }
         val move = Shell.quiet("${Ds.BIN} --name='$name' run 'mv -f $staged $target && echo __MOVED__'", 30_000)
@@ -148,8 +244,17 @@ object WlrootsLib {
             Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged'", 30_000)
             return "the checked copy could not be renamed to $target (${move.output.trim().take(120)}), so nothing was changed"
         }
+        Journal.record(
+            "wlroots library for '$name'",
+            0,
+            "$target is in place, sha256 $SHA256, pushed in small chunks and checked against this app's own hash",
+        )
         return null
     }
+
+    private fun firstHash(text: String): String =
+        text.lines().map { it.trim() }
+            .firstOrNull { it.length == 64 && it.all { c -> c.isDigit() || c in 'a'..'f' } }.orEmpty()
 
     /**
      * Every libwlroots-0.20.so in the container, replaced by this build.

@@ -49,6 +49,9 @@ object Journal {
         val entry = Entry(stamp.format(Date()), shown, code, output)
         entries.addLast(entry)
         while (entries.size > KEEP) entries.removeFirst()
+        // Also to logcat: a launch that stops has to be readable from a logcat
+        // capture, which is all he can send when the app itself is not cooperating.
+        runCatching { android.util.Log.i("Distros", "${entry.at} exit ${entry.code} ${entry.command.take(160)}") }
         runCatching {
             file?.appendText(
                 "${entry.at}  exit ${entry.code}\n  ${entry.command}\n" +

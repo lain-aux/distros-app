@@ -31,7 +31,16 @@ object Zy {
 
     suspend fun check(): String = Shell.su("$BIN check", 20_000).output
 
-    suspend fun startDaemon(): ShellResult = Shell.su("$BIN daemon", 30_000)
+    /**
+     * Starts the daemon and returns at once.
+     *
+     * `zygone daemon` in the foreground holds the terminal it was started from: run
+     * through `su -c` its stdout is a pipe that never closes, so the call that started
+     * it never came back and the whole launch stopped there, with nothing in the
+     * journal to say where. Detached, with its own log, the same way `start` is run.
+     */
+    suspend fun startDaemon(): ShellResult =
+        Shell.su("nohup $BIN daemon </dev/null >>$HOME/daemon.log 2>&1 & echo started", 25_000)
 
     suspend fun takeover(name: String): ShellResult =
         Shell.su("$BIN takeover -n '$name'", 120_000)

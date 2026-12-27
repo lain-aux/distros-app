@@ -311,6 +311,14 @@ class LaunchService : Service() {
                 notify(buildNotification(name, "Reading zygone's verbs", showActions = false))
                 val caps = runCatching { Zy.capabilities() }.getOrNull()
                 val useStart = caps?.hasStart == true
+                Journal.record(
+                    "zygone verbs for '$name'",
+                    if (caps == null) 1 else 0,
+                    caps?.let {
+                        "start: " + (if (it.hasStart) "yes" else "no") + " · version " + (it.version ?: "unread") +
+                            " · script: " + (if (it.isScript) "yes" else "no") + " · " + it.verbs.joinToString(" ")
+                    } ?: "the verb list could not be read",
+                )
                 var status = Zy.status()
 
                 // Graphics: resolved from what this phone reports and what
@@ -421,13 +429,37 @@ class LaunchService : Service() {
                 } else {
                     Registry.launch(LaunchState(name, LaunchStage.Daemon, "No start verb here (${caps?.summary ?: "help did not answer"}); daemon it is"))
                     notify(buildNotification(name, "Daemon", showActions = false))
-                    if (!status.daemonRunning) {
+                    if (status.daemonRunning) {
+                        Journal.record("zygone daemon for '$name'", 0, "already running, so nothing was started")
+                    } else {
+                        Journal.record(
+                            "zygone daemon for '$name'",
+                            0,
+                            "not running; starting it detached with its own log, and not waiting on the process",
+                        )
                         Zy.startDaemon()
-                        delay(700)
-                        status = Zy.status()
+                        // Bounded: a daemon that does not answer in ten seconds is a
+                        // failure to report, not something to wait on for ever.
+                        var polls = 0
+                        while (polls < 25 && !status.daemonRunning) {
+                            delay(400)
+                            status = Zy.status()
+                            polls++
+                        }
+                        Journal.record(
+                            "zygone daemon for '$name'",
+                            if (status.daemonRunning) 0 else 1,
+                            (if (status.daemonRunning) "answering after $polls checks" else "still not answering after $polls checks") +
+                                ": " + status.text.take(160),
+                        )
                     }
                     if (!status.daemonRunning) {
-                        return@launch failed(name, LaunchStage.Daemon, "zygone's daemon is not answering: ${status.text.take(160)}")
+                        return@launch failed(
+                            name,
+                            LaunchStage.Daemon,
+                            "zygone's daemon is not answering: ${status.text.take(160)}. " +
+                                "Its own log is ${Zy.HOME}/daemon.log.",
+                        )
                     }
                     // The host side of the bind: the socket the guest has to reach.
                     Shell.su("ls -la ${Zy.GUEST}", 15_000)
@@ -1014,8 +1046,12 @@ class LaunchService : Service() {
                 // the launch that asks for it: its own directory, never over a file the
                 // container's package manager owns.
                 if (plan.wlroots) {
-                    val libNote = WlrootsLib.ensure(name, applicationContext)
-                    desktopNote = listOf(desktopNote, libNote).filter { it.isNotBlank() }.joinToString(" ")
+                    val lib = WlrootsLib.ensure(name, applicationContext)
+                    // A desktop started without the library this launch meant to put in
+                    // place would fail exactly as it did before, and the log would look
+                    // like a new problem. So a failed install stops the launch here.
+                    if (lib.failed) return DesktopOutcome("", failure = lib.note)
+                    desktopNote = listOf(desktopNote, lib.note).filter { it.isNotBlank() }.joinToString(" ")
                 }
                 val started = DesktopLauncher.start(name, plan, graphics, sandbox)
                 if (!started.ok) {
