@@ -35,8 +35,8 @@ object WlrootsLib {
     /** The copy in this app's assets. */
     const val ASSET = "wlroots/libwlroots-0.20.so"
 
-    /** The one build this app ships: release v0.20.3-distros-8, aarch64 glibc. */
-    const val SHA256 = "ae45e353e8acfcb05a99454c7372525b6bbe65c1681f9614d6f5637a27a07238"
+    /** The one build this app ships: release v0.20.3-distros-9, aarch64 glibc. */
+    const val SHA256 = "e1513920aadfb994a27492312783e82d6c312c716db7f376bf8c7cf1d0f99fb1"
 
     /** Suffix of the copy kept of the container's own library, before it is replaced. */
     const val BACKUP_SUFFIX = ".distros-orig"
