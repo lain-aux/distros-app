@@ -25,6 +25,7 @@ import dev.auroxion.distros.data.Reasons
 import dev.auroxion.distros.data.Registry
 import dev.auroxion.distros.data.SessionLog
 import dev.auroxion.distros.data.ShowNotice
+import dev.auroxion.distros.data.WlrootsLib
 import dev.auroxion.distros.data.Shell
 import dev.auroxion.distros.data.Zy
 import dev.auroxion.distros.data.ZygoneManager
@@ -609,238 +610,24 @@ class LaunchService : Service() {
                 // what he types in the distro's terminal. Then a zygone unit, if the
                 // image ships one. Then a desktop this app knows how to start with the
                 // environment zygone's own units set.
-                val units = runCatching { DesktopLauncher.units(name) }.getOrDefault(emptyList())
-                val pick = resolveDesktop(name, prefs, intent.getStringExtra(EXTRA_DESKTOP), units)
-                if (pick.ask) return@launch
-                var plan = pick.plan
-                // A command set on the distro's screen is used exactly as written, so
-                // when it is not in the container that is the whole answer: say which
-                // field it came from and what it is missing, instead of starting a path
-                // that cannot run and reporting the shell's error afterwards.
-                if (pick.override != null && pick.override.startsWith("/")) {
-                    val there = runCatching {
-                        Shell.su("${Ds.BIN} --name='$name' run 'test -x ${pick.override} && echo yes || echo no'", 20_000)
-                            .output.contains("yes")
-                    }.getOrDefault(true)
-                    if (!there) {
-                        return@launch failed(
-                            name,
-                            LaunchStage.Desktop,
-                            "The command set for $name on its own screen is ${pick.override}, and there is no such executable in the container.\n\n" +
-                                "That field is used exactly as written, so it needs the real path: the desktop's own start command as it is inside this container. " +
-                                "Clear it to let the app look for a desktop instead.",
-                        )
-                    }
-                }
-
-                plan = planEnvFor(name, plan, graphics, prefs, diagVirpipe)
-
-                var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")
-
                 // Counted before the desktop starts: any "showing the guest" after
                 // this is the desktop this launch started, never an older line.
                 val baseline = runCatching { Zy.shownCount() }.getOrDefault(0)
-                if (plan.command == null && units.isNotEmpty()) {
-                    Registry.launch(
-                        LaunchState(name, LaunchStage.Desktop, "The container starts its own desktop: ${units.first().substringAfterLast('/')}")
-                    )
-                } else {
-                    // A desktop from an earlier session holds the socket this launch
-                    // just replaced. It can never connect, so it is ended here rather
-                    // than waited for.
-                    val orphan = runCatching { DesktopLauncher.stopExisting(name) }.getOrDefault("")
-                    if (orphan.contains("killed")) {
-                        desktopNote = "A desktop from an earlier session was still running ($orphan) and held the old socket, " +
-                            "so it was ended before this launch started a new one."
-                    }
-                    Registry.launch(LaunchState(name, LaunchStage.Desktop, "Waiting for the container's init"))
-                    notify(buildNotification(name, "Waiting for the container", showActions = false))
-                    val notReady = awaitDesktopReady(name, virglPath)
-                    if (notReady != null) return@launch failed(name, LaunchStage.Desktop, notReady)
-                    if (plan.command == null) {
-                        Journal.record(
-                            "desktop probe for '$name': nothing found",
-                            1,
-                            "looked for " + DesktopLauncher.LOOKED_FOR.joinToString(", "),
-                        )
-                        // A container prepared for Anland, Droidspaces' own KWin display
-                        // path, has no reason to carry a zygone-compatible session.
-                        val anland = runCatching {
-                            Ds.show()?.running?.firstOrNull { it.name == name }?.anlandSock
-                        }.getOrNull()
-                        DesktopSupport.markMissing(
-                            name,
-                            "no desktop found in $name. It was looked for on PATH and at " +
-                                DesktopLauncher.LOOKED_FOR.joinToString(", ") + ", and none of them is there.",
-                        )
-                        val imageScript = runCatching { DesktopLauncher.desktopCommand(name) }.getOrNull()
-                        desktopNote = "no desktop found in $name. It was looked for on PATH and at " +
-                            DesktopLauncher.LOOKED_FOR.joinToString(", ") + ", and none of them is there." +
-                            (if (imageScript != null)
-                                " The image ships its own $imageScript; the app no longer runs a script to start the desktop, so this one has to be named by hand."
-                            else "") +
-                            if (!anland.isNullOrBlank()) {
-                                " This container is set up for Anland, Droidspaces' own display path (it has a live " +
-                                    "anland_sock), so it needs a desktop for zygone installed before this can work."
-                            } else {
-                                ""
-                            }
-                    } else {
-                        Journal.record(
-                            "desktop probe for '$name': ${plan.command} as ${plan.user}",
-                            0,
-                            plan.foundBy,
-                        )
-                        // The zygone session has to exist before a compositor is
-                        // exec'd. Without it the compositor has nothing to draw into,
-                        // exits at once, and the launch reads like a crash: that is the
-                        // launch that ended with "nothing is connected to zygone".
-                        var sessionProblem = ""
-                        if (runCatching { Zy.status() }.getOrNull()?.daemonRunning != true) {
-                            Registry.launch(
-                                LaunchState(name, LaunchStage.Desktop, "Starting zygone's daemon, which the desktop draws into")
-                            )
-                            Zy.startDaemon()
-                            var waited = 0
-                            while (waited < 50 && !Zy.socketPresent()) {
-                                delay(200)
-                                waited++
-                            }
-                        }
-                        // A daemon with no session is not a session: after `zygone
-                        // stop` its socket, env and speaker are gone until something
-                        // opens one for a container. takeover is that verb in the
-                        // zygone this phone runs (v1.4.0 has no `start`), and it is
-                        // what makes /run/zygone/wayland-0 exist inside the container.
-                        var takeoverNote = ""
-                        if (!Zy.socketPresent()) {
-                            Registry.launch(
-                                LaunchState(name, LaunchStage.Desktop, "zygone has no session for $name; opening one")
-                            )
-                            val taken = runCatching { Zy.takeover(name) }.getOrNull()
-                            var waited = 0
-                            while (waited < 75 && !Zy.socketPresent()) {
-                                delay(200)
-                                waited++
-                            }
-                            takeoverNote = "zygone takeover -n $name: " +
-                                (taken?.output?.lines()?.firstOrNull { it.isNotBlank() } ?: "no answer")
-                            Journal.record(
-                                "zygone session for '$name'",
-                                if (Zy.socketPresent()) 0 else 1,
-                                takeoverNote,
-                            )
-                        }
-                        if (!Zy.socketPresent()) {
-                            sessionProblem = "zygone's daemon is not serving: ${Zy.GUEST_SOCKET} is not there, " +
-                                "so a compositor would have nothing to connect to. Nothing was started. " +
-                                takeoverNote
-                        } else {
-                            val inside = Shell.su(
-                                "${Ds.BIN} --name='$name' run 'test -S /run/zygone/wayland-0 && echo yes || echo no'",
-                                20_000,
-                            ).output.contains("yes")
-                            if (!inside) {
-                                sessionProblem = "the container has no /run/zygone/wayland-0: the bind of zygone's " +
-                                    "folder did not land, so a compositor would have nothing to connect to. Nothing was started."
-                            }
-                        }
-                        if (sessionProblem.isNotEmpty()) {
-                            Journal.record("zygone session missing before the desktop for '$name'", 1, sessionProblem)
-                            return@launch failed(name, LaunchStage.Desktop, sessionProblem)
-                        }
-
-                        // VirGL, from the desktop user's side: a connect to the
-                        // socket, as that user, before anything starts. The socket is
-                        // a unix socket, so this is a permission question, and the
-                        // answer decides whether virpipe can work at all.
-                        if (virglPath) desktopNote = virglConnectNote(name, plan.user, desktopNote)
-                        Registry.launch(
-                            LaunchState(name, LaunchStage.Desktop, "Starting ${plan.command} as ${plan.user}, from ${plan.foundBy}")
-                        )
-                        notify(buildNotification(name, "Starting the desktop inside the container", showActions = false))
-                        val uid = runCatching { DesktopLauncher.effectiveUid(name, plan.user) }.getOrDefault("")
-                        Journal.record(
-                            "desktop user: asked for ${plan.user}, the wrapper reports uid ${uid.ifBlank { "unknown" }}",
-                            0,
-                            if (plan.user != "root" && uid != "0" && uid.isNotBlank()) "as asked"
-                            else if (plan.user != "root") "the switch did not take: it runs as uid ${uid.ifBlank { "unknown" }}"
-                            else "",
-                        )
-                        if (plan.user != "root" && uid == "0") {
-                            desktopNote = "The app asked for ${plan.user} but the desktop runs as root (uid 0); " +
-                                "the user switch did not take in this container."
-                        }
-                        // His rule first: the desktop's own paths belong to its user.
-                        val (desktopHome, desktopRuntime) = runCatching {
-                            DesktopLauncher.homeAndRuntime(name, plan.user)
-                        }.getOrDefault("/root" to "/run/user/0")
-                        val ownershipNote = runCatching {
-                            DesktopLauncher.ownUserPaths(name, plan.user, desktopHome, desktopRuntime)
-                        }.getOrDefault("")
-                        // Then the probe that decides which cause is real here: the
-                        // cache the glycin loader binds, and whether bwrap can make a
-                        // namespace as this account.
-                        val probe = runCatching { DesktopLauncher.probeLoader(name, plan.user, desktopHome) }.getOrNull()
-                        // The probe asks whether bwrap runs. The previous session's own
-                        // log says what actually happened to a desktop that died, and it
-                        // is the stronger evidence: a namespace hook can make the probe
-                        // pass while bwrap's full --unshare-all still fails.
-                        val evidence = runCatching { DesktopLauncher.sandboxEvidence(name) }.getOrNull()
-                        val sandbox = if (evidence != null) false else probe?.bwrap
-                        val sandboxNote = when {
-                            evidence != null ->
-                                "The last session's own log shows the image loader exiting 1 under bwrap, " +
-                                    "so the image and web sandboxes are off for this desktop: " + evidence
-                            sandbox == true -> "bwrap works here, so the loader sandbox is left on"
-                            sandbox == false -> "bwrap cannot run here" +
-                                (if (probe?.detail.isNullOrBlank()) "" else " (${probe.detail})") +
-                                ", so the image and web sandboxes are off for this desktop"
-                            else -> "bwrap is not installed here, so the loader sandbox question does not arise"
-                        } + (if (probe?.cacheWritable == false)
-                            "; and $desktopHome/.cache/glycin was not writable by ${plan.user}, which is the other candidate cause" else "")
-                        val started = DesktopLauncher.start(name, plan, graphics, sandbox)
-                        if (!started.ok) {
-                            desktopNote = "Starting the desktop inside the container failed: ${started.output.take(200)}"
-                        } else {
-                            // Two samples, not one: a session that dies at five
-                            // seconds is not "still running".
-                            delay(3_000)
-                            val aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
-                            delay(3_000)
-                            val alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
-                            val desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
-                            desktopNote = "The app started the compositor itself: ${plan.command}" +
-                                (if (plan.args.isNotBlank()) " ${plan.args}" else "") +
-                                " as ${plan.user}, from ${plan.foundBy}. " +
-                                (if (alive) "It was still running six seconds later." else "It exited within six seconds.") +
-                                "\nGraphics: ${graphics.line}" +
-                                (if (ownershipNote.isBlank()) "" else "\n$ownershipNote") +
-                                "\n$sandboxNote" +
-                                (if (desktopLog.isBlank()) "" else "\nIts own log:\n$desktopLog")
-                        }
-                    }
-                }
-
-                // VirGL end to end: Droidspaces bridges its server's socket into the
-                // container at /tmp/.virgl_test. If that is missing, virpipe has
-                // nothing to talk to and the desktop draws in software whatever the
-                // environment says, so the launch says which it is.
-                if (virglPath) {
-                    val bridged = runCatching {
-                        Shell.su(
-                            "${Ds.BIN} --name='$name' run 'test -S ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET} && echo yes || echo no'",
-                            20_000,
-                        ).output.contains("yes")
-                    }.getOrDefault(false)
-                    val line = if (bridged)
-                        "VirGL: the server's socket is in the container at ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET}"
-                    else
-                        "VirGL: no socket at ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET} in the container, so this desktop cannot have drawn on the GPU"
-                    Journal.record("virgl bridge for '$name'", if (bridged) 0 else 1, line)
-                    desktopNote = (if (desktopNote.isBlank()) "" else desktopNote + " ") + line
-                }
-                Registry.complete(name, LaunchStage.Desktop)
+                val desktopOutcome = startDesktop(
+                    name = name,
+                    prefs = prefs,
+                    desktopOverride = intent.getStringExtra(EXTRA_DESKTOP),
+                    graphics = graphics,
+                    virglPath = virglPath,
+                    diagVirpipe = diagVirpipe,
+                    gpuNote = gpuNote,
+                    virglNote = virglNote,
+                    serverNote = serverNote,
+                    daemonNote = daemonNote,
+                )
+                if (desktopOutcome.stop) return@launch
+                desktopOutcome.failure?.let { return@launch failed(name, LaunchStage.Desktop, it) }
+                var desktopNote = desktopOutcome.desktopNote
 
                 // 7. Show. zygone itself is asked whether a desktop is shown:
                 // `zygone show` answers "shown" and exits 0 only when one is, and
@@ -1014,6 +801,268 @@ class LaunchService : Service() {
      * package for it. Kept out of the launch coroutine so that body stays small enough
      * for the compiler, and because each part reports itself separately.
      */
+
+    /**
+     * The desktop stage of a launch: pick the desktop, give it a session to draw
+     * into, and start it as the account that owns its paths. Its own function, not
+     * a stretch of the launch coroutine: that coroutine had reached the JVM's
+     * method-size ceiling, and this stage is the one that keeps growing.
+     */
+    private suspend fun startDesktop(
+        name: String,
+        prefs: android.content.SharedPreferences,
+        desktopOverride: String?,
+        graphics: dev.auroxion.distros.data.Graphics.Resolution,
+        virglPath: Boolean,
+        diagVirpipe: Boolean,
+        gpuNote: String,
+        virglNote: String,
+        serverNote: String,
+        daemonNote: String,
+    ): DesktopOutcome {
+        // 6. Desktop. The image's own `desktop` command wins, because that is
+        // what he types in the distro's terminal. Then a zygone unit, if the
+        // image ships one. Then a desktop this app knows how to start with the
+        // environment zygone's own units set.
+        val units = runCatching { DesktopLauncher.units(name) }.getOrDefault(emptyList())
+        val pick = resolveDesktop(name, prefs, desktopOverride, units)
+        if (pick.ask) return DesktopOutcome("", stop = true)
+        var plan = pick.plan
+        // A command set on the distro's screen is used exactly as written, so
+        // when it is not in the container that is the whole answer: say which
+        // field it came from and what it is missing, instead of starting a path
+        // that cannot run and reporting the shell's error afterwards.
+        if (pick.override != null && pick.override.startsWith("/")) {
+            val there = runCatching {
+                Shell.su("${Ds.BIN} --name='$name' run 'test -x ${pick.override} && echo yes || echo no'", 20_000)
+                    .output.contains("yes")
+            }.getOrDefault(true)
+            if (!there) {
+                return DesktopOutcome(
+                    "",
+                    failure = "The command set for $name on its own screen is ${pick.override}, and there is no such executable in the container.\n\n" +
+                        "That field is used exactly as written, so it needs the real path: the desktop's own start command as it is inside this container. " +
+                        "Clear it to let the app look for a desktop instead.",
+                )
+            }
+        }
+
+        plan = planEnvFor(name, plan, graphics, prefs, diagVirpipe, virglPath)
+
+        var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")
+
+        if (plan.command == null && units.isNotEmpty()) {
+            Registry.launch(
+                LaunchState(name, LaunchStage.Desktop, "The container starts its own desktop: ${units.first().substringAfterLast('/')}")
+            )
+        } else {
+            // A desktop from an earlier session holds the socket this launch
+            // just replaced. It can never connect, so it is ended here rather
+            // than waited for.
+            val orphan = runCatching { DesktopLauncher.stopExisting(name) }.getOrDefault("")
+            if (orphan.contains("killed")) {
+                desktopNote = "A desktop from an earlier session was still running ($orphan) and held the old socket, " +
+                    "so it was ended before this launch started a new one."
+            }
+            Registry.launch(LaunchState(name, LaunchStage.Desktop, "Waiting for the container's init"))
+            notify(buildNotification(name, "Waiting for the container", showActions = false))
+            val notReady = awaitDesktopReady(name, virglPath)
+            if (notReady != null) return DesktopOutcome("", failure = notReady)
+            if (plan.command == null) {
+                Journal.record(
+                    "desktop probe for '$name': nothing found",
+                    1,
+                    "looked for " + DesktopLauncher.LOOKED_FOR.joinToString(", "),
+                )
+                // A container prepared for Anland, Droidspaces' own KWin display
+                // path, has no reason to carry a zygone-compatible session.
+                val anland = runCatching {
+                    Ds.show()?.running?.firstOrNull { it.name == name }?.anlandSock
+                }.getOrNull()
+                DesktopSupport.markMissing(
+                    name,
+                    "no desktop found in $name. It was looked for on PATH and at " +
+                        DesktopLauncher.LOOKED_FOR.joinToString(", ") + ", and none of them is there.",
+                )
+                val imageScript = runCatching { DesktopLauncher.desktopCommand(name) }.getOrNull()
+                desktopNote = "no desktop found in $name. It was looked for on PATH and at " +
+                    DesktopLauncher.LOOKED_FOR.joinToString(", ") + ", and none of them is there." +
+                    (if (imageScript != null)
+                        " The image ships its own $imageScript; the app no longer runs a script to start the desktop, so this one has to be named by hand."
+                    else "") +
+                    if (!anland.isNullOrBlank()) {
+                        " This container is set up for Anland, Droidspaces' own display path (it has a live " +
+                            "anland_sock), so it needs a desktop for zygone installed before this can work."
+                    } else {
+                        ""
+                    }
+            } else {
+                Journal.record(
+                    "desktop probe for '$name': ${plan.command} as ${plan.user}",
+                    0,
+                    plan.foundBy,
+                )
+                // The zygone session has to exist before a compositor is
+                // exec'd. Without it the compositor has nothing to draw into,
+                // exits at once, and the launch reads like a crash: that is the
+                // launch that ended with "nothing is connected to zygone".
+                var sessionProblem = ""
+                if (runCatching { Zy.status() }.getOrNull()?.daemonRunning != true) {
+                    Registry.launch(
+                        LaunchState(name, LaunchStage.Desktop, "Starting zygone's daemon, which the desktop draws into")
+                    )
+                    Zy.startDaemon()
+                    var waited = 0
+                    while (waited < 50 && !Zy.socketPresent()) {
+                        delay(200)
+                        waited++
+                    }
+                }
+                // A daemon with no session is not a session: after `zygone
+                // stop` its socket, env and speaker are gone until something
+                // opens one for a container. takeover is that verb in the
+                // zygone this phone runs (v1.4.0 has no `start`), and it is
+                // what makes /run/zygone/wayland-0 exist inside the container.
+                var takeoverNote = ""
+                if (!Zy.socketPresent()) {
+                    Registry.launch(
+                        LaunchState(name, LaunchStage.Desktop, "zygone has no session for $name; opening one")
+                    )
+                    val taken = runCatching { Zy.takeover(name) }.getOrNull()
+                    var waited = 0
+                    while (waited < 75 && !Zy.socketPresent()) {
+                        delay(200)
+                        waited++
+                    }
+                    takeoverNote = "zygone takeover -n $name: " +
+                        (taken?.output?.lines()?.firstOrNull { it.isNotBlank() } ?: "no answer")
+                    Journal.record(
+                        "zygone session for '$name'",
+                        if (Zy.socketPresent()) 0 else 1,
+                        takeoverNote,
+                    )
+                }
+                if (!Zy.socketPresent()) {
+                    sessionProblem = "zygone's daemon is not serving: ${Zy.GUEST_SOCKET} is not there, " +
+                        "so a compositor would have nothing to connect to. Nothing was started. " +
+                        takeoverNote
+                } else {
+                    val inside = Shell.su(
+                        "${Ds.BIN} --name='$name' run 'test -S /run/zygone/wayland-0 && echo yes || echo no'",
+                        20_000,
+                    ).output.contains("yes")
+                    if (!inside) {
+                        sessionProblem = "the container has no /run/zygone/wayland-0: the bind of zygone's " +
+                            "folder did not land, so a compositor would have nothing to connect to. Nothing was started."
+                    }
+                }
+                if (sessionProblem.isNotEmpty()) {
+                    Journal.record("zygone session missing before the desktop for '$name'", 1, sessionProblem)
+                    return DesktopOutcome("", failure = sessionProblem)
+                }
+
+                // VirGL, from the desktop user's side: a connect to the
+                // socket, as that user, before anything starts. The socket is
+                // a unix socket, so this is a permission question, and the
+                // answer decides whether virpipe can work at all.
+                if (virglPath) desktopNote = virglConnectNote(name, plan.user, desktopNote)
+                Registry.launch(
+                    LaunchState(name, LaunchStage.Desktop, "Starting ${plan.command} as ${plan.user}, from ${plan.foundBy}")
+                )
+                notify(buildNotification(name, "Starting the desktop inside the container", showActions = false))
+                val uid = runCatching { DesktopLauncher.effectiveUid(name, plan.user) }.getOrDefault("")
+                Journal.record(
+                    "desktop user: asked for ${plan.user}, the wrapper reports uid ${uid.ifBlank { "unknown" }}",
+                    0,
+                    if (plan.user != "root" && uid != "0" && uid.isNotBlank()) "as asked"
+                    else if (plan.user != "root") "the switch did not take: it runs as uid ${uid.ifBlank { "unknown" }}"
+                    else "",
+                )
+                if (plan.user != "root" && uid == "0") {
+                    desktopNote = "The app asked for ${plan.user} but the desktop runs as root (uid 0); " +
+                        "the user switch did not take in this container."
+                }
+                // His rule first: the desktop's own paths belong to its user.
+                val (desktopHome, desktopRuntime) = runCatching {
+                    DesktopLauncher.homeAndRuntime(name, plan.user)
+                }.getOrDefault("/root" to "/run/user/0")
+                val ownershipNote = runCatching {
+                    DesktopLauncher.ownUserPaths(name, plan.user, desktopHome, desktopRuntime)
+                }.getOrDefault("")
+                // Then the probe that decides which cause is real here: the
+                // cache the glycin loader binds, and whether bwrap can make a
+                // namespace as this account.
+                val probe = runCatching { DesktopLauncher.probeLoader(name, plan.user, desktopHome) }.getOrNull()
+                // The probe asks whether bwrap runs. The previous session's own
+                // log says what actually happened to a desktop that died, and it
+                // is the stronger evidence: a namespace hook can make the probe
+                // pass while bwrap's full --unshare-all still fails.
+                val evidence = runCatching { DesktopLauncher.sandboxEvidence(name) }.getOrNull()
+                val sandbox = if (evidence != null) false else probe?.bwrap
+                val sandboxNote = when {
+                    evidence != null ->
+                        "The last session's own log shows the image loader exiting 1 under bwrap, " +
+                            "so the image and web sandboxes are off for this desktop: " + evidence
+                    sandbox == true -> "bwrap works here, so the loader sandbox is left on"
+                    sandbox == false -> "bwrap cannot run here" +
+                        (if (probe?.detail.isNullOrBlank()) "" else " (${probe.detail})") +
+                        ", so the image and web sandboxes are off for this desktop"
+                    else -> "bwrap is not installed here, so the loader sandbox question does not arise"
+                } + (if (probe?.cacheWritable == false)
+                    "; and $desktopHome/.cache/glycin was not writable by ${plan.user}, which is the other candidate cause" else "")
+                // The wlroots this app carries goes in before the start, and only for
+                // the launch that asks for it: its own directory, never over a file the
+                // container's package manager owns.
+                if (virglPath && plan.wlroots) {
+                    val libNote = WlrootsLib.ensure(name, applicationContext)
+                    desktopNote = listOf(desktopNote, libNote).filter { it.isNotBlank() }.joinToString(" ")
+                }
+                val started = DesktopLauncher.start(name, plan, graphics, sandbox)
+                if (!started.ok) {
+                    desktopNote = "Starting the desktop inside the container failed: ${started.output.take(200)}"
+                } else {
+                    // Two samples, not one: a session that dies at five
+                    // seconds is not "still running".
+                    delay(3_000)
+                    val aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                    delay(3_000)
+                    val alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                    val desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
+                    desktopNote = "The app started the compositor itself: ${plan.command}" +
+                        (if (plan.args.isNotBlank()) " ${plan.args}" else "") +
+                        " as ${plan.user}, from ${plan.foundBy}. " +
+                        (if (alive) "It was still running six seconds later." else "It exited within six seconds.") +
+                        "\nGraphics: ${graphics.line}" +
+                        (if (ownershipNote.isBlank()) "" else "\n$ownershipNote") +
+                        "\n$sandboxNote" +
+                        (if (desktopLog.isBlank()) "" else "\nIts own log:\n$desktopLog") +
+                        (if (virglPath && plan.wlroots) "\n" + WlrootsLib.evidence(name) else "")
+                }
+            }
+        }
+
+        // VirGL end to end: Droidspaces bridges its server's socket into the
+        // container at /tmp/.virgl_test. If that is missing, virpipe has
+        // nothing to talk to and the desktop draws in software whatever the
+        // environment says, so the launch says which it is.
+        if (virglPath) {
+            val bridged = runCatching {
+                Shell.su(
+                    "${Ds.BIN} --name='$name' run 'test -S ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET} && echo yes || echo no'",
+                    20_000,
+                ).output.contains("yes")
+            }.getOrDefault(false)
+            val line = if (bridged)
+                "VirGL: the server's socket is in the container at ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET}"
+            else
+                "VirGL: no socket at ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET} in the container, so this desktop cannot have drawn on the GPU"
+            Journal.record("virgl bridge for '$name'", if (bridged) 0 else 1, line)
+            desktopNote = (if (desktopNote.isBlank()) "" else desktopNote + " ") + line
+        }
+        Registry.complete(name, LaunchStage.Desktop)
+        return DesktopOutcome(desktopNote)
+    }
+
     private suspend fun gpuNotes(name: String): String {
         val prefs = getSharedPreferences("distros", 0)
         var gpuNote = ""
@@ -1093,6 +1142,17 @@ class LaunchService : Service() {
         val plan: DesktopLauncher.Plan,
         val ask: Boolean = false,
         val override: String? = null,
+    )
+
+    /**
+     * What the desktop stage produced: the note the launch screen shows, and either a
+     * reason to stop with a failure or a reason to stop without one (a desktop choice
+     * still being asked for). Both empty means the stage ran.
+     */
+    private data class DesktopOutcome(
+        val desktopNote: String,
+        val failure: String? = null,
+        val stop: Boolean = false,
     )
 
     /**
@@ -1234,6 +1294,7 @@ class LaunchService : Service() {
         graphics: dev.auroxion.distros.data.Graphics.Resolution,
         prefs: android.content.SharedPreferences,
         diagVirpipe: Boolean,
+        virglPath: Boolean,
     ): DesktopLauncher.Plan {
         var plan = start
             // The diagnostic, when it is on: the software device stays (it is the
@@ -1301,6 +1362,29 @@ class LaunchService : Service() {
                         "left to choose: it picks pixman, whose shm buffers need no DRM node and no linux-dmabuf",
                     )
                 }
+            }
+
+            // A wlroots desktop on the VirGL path draws through a driver that cannot
+            // hand out dma-bufs, so the library this app carries is put in front of the
+            // container's own and told to render through shared memory. Both lines are
+            // set here, on the desktop's own environment, and nowhere else: a launch
+            // that is not VirGL, and a desktop that is not wlroots, never see them.
+            if (virglPath && plan.wlroots && plan.command != null) {
+                plan = plan.copy(
+                    env = plan.env +
+                        // Appended, not replaced: an image that sets its own search path
+                        // keeps it, and the trailing-colon form is avoided because an
+                        // empty field in LD_LIBRARY_PATH means the current directory.
+                        ("LD_LIBRARY_PATH" to
+                            WlrootsLib.DIR + "\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}") +
+                        ("WLR_RENDERER_SHM" to "1"),
+                )
+                Journal.record(
+                    "wlroots shared-memory output for '$name'",
+                    0,
+                    "this launch draws through virpipe, which has no EGL_EXT_image_dma_buf_import, so " +
+                        "WLR_RENDERER_SHM=1 and ${WlrootsLib.DIR} ahead of the container's own wlroots",
+                )
             }
         return plan
     }
