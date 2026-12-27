@@ -157,8 +157,13 @@ object WlrootsLib {
                 )
                 return "the copy placed at $hostFile hashes to ${hostHash.ifBlank { "nothing" }}, not $SHA256, so nothing was changed"
             }
+            // The directory the file is going into may not exist yet: the side copy's
+            // own directory is created here, and the package's file lives in one that
+            // does. Without this the copy failed silently and the hash came back empty.
+            val targetDir = target.substringBeforeLast('/')
             val inside = Shell.quiet(
-                "${Ds.BIN} --name='$name' run 'cp -f $guestDir/libwlroots-0.20.so $staged && " +
+                "${Ds.BIN} --name='$name' run 'mkdir -p $targetDir && chmod 755 $targetDir && " +
+                    "cp -f $guestDir/libwlroots-0.20.so $staged && " +
                     "chmod 644 $staged && sha256sum $staged | cut -d\" \" -f1'",
                 120_000,
             )
@@ -169,7 +174,7 @@ object WlrootsLib {
                     "wlroots library for '$name'",
                     1,
                     "the copy the container read from $guestDir hashes to ${got.ifBlank { "nothing" }}, " +
-                        "not $SHA256, so nothing was changed",
+                        "not $SHA256, so nothing was changed. Its own words: " + inside.output.trim().take(200),
                 )
                 return "the copy that arrived hashes to ${got.ifBlank { "nothing" }}, not $SHA256, so nothing was changed"
             }
