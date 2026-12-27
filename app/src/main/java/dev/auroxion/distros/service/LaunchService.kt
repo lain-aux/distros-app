@@ -1206,6 +1206,19 @@ class LaunchService : Service() {
         // leave Droidspaces unable to start VirGL at all, and the note has to show
         // the path was really there before the start.
         journalGraphics(name, graphics, host, serverState)
+        // On every VirGL launch, not only the ones that start the server: which EGL
+        // names resolve and what the linker says about the binary is the fact that
+        // named the last failure, and it belongs on the launch that matters.
+        if (virglPath) {
+            val libs = runCatching {
+                dev.auroxion.distros.data.VirglServer.libraryReport(applicationContext)
+            }.getOrDefault("")
+            Journal.record(
+                "VirGL server libraries",
+                if (libs.isBlank()) 1 else 0,
+                if (libs.isBlank()) "the library report printed nothing" else libs.take(700),
+            )
+        }
         return virglNote
     }
 

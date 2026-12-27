@@ -232,6 +232,26 @@ object VirglServer {
      * can say "running" in one line and "stopped" in the next.
      */
     /**
+     * Which libraries the server resolves, read on every VirGL launch rather than only
+     * when the server is started. An EGL name that resolves to nothing is the failure
+     * that killed the server on its first client, so it has to be visible on the launch
+     * that matters, including the ones where the server was already listening.
+     */
+    suspend fun libraryReport(context: Context): String {
+        val bin = binaryPath(context)
+        val out = Shell.su(
+            "d='$SOCKET_DIR/egl'; ls -l \"\$d\" 2>&1 | awk '{print \$9, \$10, \$11}' | tr '\\n' ' '; " +
+                "echo __LDD__; ldd '$bin' 2>&1 | tr '\\n' ' ' | cut -c1-300",
+            15_000,
+        ).output
+        val parts = out.split("__LDD__")
+        val names = parts.getOrNull(0)?.trim().orEmpty()
+        val ldd = parts.getOrNull(1)?.trim().orEmpty()
+        return (if (names.isBlank()) "no EGL names in $SOCKET_DIR/egl" else "EGL names: $names") +
+            (if (ldd.isBlank()) "" else " · ldd: $ldd")
+    }
+
+    /**
      * What the server itself has written, read after a client has been and gone.
      * Its stderr is unbuffered, so anything it said about a client is in the file
      * while the process is still running; stdout is block-buffered into the same file
