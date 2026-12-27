@@ -1333,12 +1333,30 @@ class LaunchService : Service() {
         Shell.su("cp '$staged' '$shared/distros-connect' && chmod 0755 '$shared/distros-connect'", 15_000)
         val run = if (user.isBlank() || user == "root") "/tmp/.distros-connect $guest"
         else "su $user -s /bin/sh -c \"/tmp/.distros-connect $guest\""
+        // The copy's source is the guest path of the directory the app binds in, not
+        // the host path: inside the container the host path does not exist, and the
+        // first version of this hid that behind a redirect. Nothing here is silenced,
+        // and the staging is read back before anything is asked of the socket.
+        val guestDir = dev.auroxion.distros.data.VirglServer.SHARED_GUEST_DIR
         val out = Shell.su(
-            "${Ds.BIN} --name='$name' run 'cp $shared/distros-connect /tmp/.distros-connect 2>/dev/null; " +
-                "chmod 700 /tmp/.distros-connect 2>/dev/null; $run 2>&1; " +
+            "${Ds.BIN} --name='$name' run 'cp $guestDir/distros-connect /tmp/.distros-connect; " +
+                "chmod 700 /tmp/.distros-connect; " +
+                "if [ -x /tmp/.distros-connect ]; then echo __STAGED__ok; " +
+                "else echo __STAGED__missing; ls -l $guestDir 2>&1 | head -n 3; fi; " +
+                "$run 2>&1; " +
                 "echo __MODE__\$(ls -l $guest 2>&1 | head -n 1)'",
             25_000,
         ).output
+        val reached = out.contains("__STAGED__ok")
+        if (!reached) {
+            Journal.record(
+                "virgl connect as '$user' for '$name'",
+                1,
+                "the helper did not reach /tmp in the container, so the connect was not attempted · " +
+                    out.take(400),
+            )
+            return "The connect test did not run: its helper did not reach the container."
+        }
         val answer = out.lines().firstOrNull {
             it.startsWith("connect ok") || it.startsWith("connect refused")
         }?.trim().orEmpty()
@@ -1358,6 +1376,19 @@ class LaunchService : Service() {
             if (ok) 0 else 1,
             answer + (if (mode.isBlank()) "" else " · $guest is $mode") +
                 (if (ok) "" else " · the desktop's own client fails here, before any protocol talk"),
+        )
+        // The server's own words, read after a client has been and gone. A connect
+        // alone makes it accept and initialise its renderer, so whatever it said about
+        // that is in the file by now; stderr is unbuffered, so a message it wrote is
+        // there even though the process is still running.
+        val log = runCatching { dev.auroxion.distros.data.VirglServer.logTail() }.getOrDefault("")
+        val alive = runCatching { dev.auroxion.distros.data.VirglServer.state(applicationContext) }
+            .getOrNull()?.phase?.name.orEmpty()
+        Journal.record(
+            "VirGL server after a client for '$name'",
+            if (log.isBlank()) 1 else 0,
+            (if (log.isBlank()) "it printed nothing" else log.take(700)) +
+                " · server state " + alive.ifBlank { "unknown" },
         )
         return if (ok) "The socket answered a connect as $user."
         else "The socket refused a connect as $user ($answer), so this desktop cannot reach the VirGL server."

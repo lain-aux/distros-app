@@ -228,6 +228,15 @@ object VirglServer {
      * The answer is always a [State]: the same value the card renders, so nothing
      * can say "running" in one line and "stopped" in the next.
      */
+    /**
+     * What the server itself has written, read after a client has been and gone.
+     * Its stderr is unbuffered, so anything it said about a client is in the file
+     * while the process is still running; stdout is block-buffered into the same file
+     * and may show nothing yet.
+     */
+    suspend fun logTail(lines: Int = 20): String = Shell.su("tail -n $lines $LOG 2>/dev/null", 10_000)
+        .output.lines().filterNot { it.startsWith("__") }.joinToString("\n").trim()
+
     suspend fun ensureRunning(context: Context, waitMs: Int = 8_000): State {
         val now = state(context)
         if (now.phase == Phase.Listening) return now
@@ -267,8 +276,8 @@ object VirglServer {
                 // setsid where the phone has it: the server has to outlive the shell
                 // that starts it, and nohup alone leaves it in the su session's
                 // process group.
-                "( if command -v setsid >/dev/null 2>&1; then setsid '$bin' --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & " +
-                "else nohup '$bin' --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & fi; echo \$! > /data/local/tmp/distros-virgl.pid ) ; " +
+                "( if command -v setsid >/dev/null 2>&1; then setsid '$bin' --no-fork --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & " +
+                "else nohup '$bin' --no-fork --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & fi; echo \$! > /data/local/tmp/distros-virgl.pid ) ; " +
                 "i=0; while [ ! -S '$SOCKET' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
                 "echo __PID__\$(cat /data/local/tmp/distros-virgl.pid 2>/dev/null); " +
                 "if [ -S '$SOCKET' ]; then echo __SOCK__yes; else echo __SOCK__no; fi; " +
