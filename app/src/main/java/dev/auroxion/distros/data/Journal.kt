@@ -20,6 +20,17 @@ object Journal {
 
     private const val KEEP = 400
     private const val OUTPUT_LIMIT = 4000
+
+    /**
+     * A command longer than this is a payload, not a command: a file pushed into a
+     * container travels as one long argument. Keeping it whole put megabytes of base64
+     * in memory and in the journal file, which is a real cost on a phone that is
+     * running a container at the same time, and no one can read it anyway.
+     */
+    private const val COMMAND_LIMIT = 2000
+
+    /** The most text the log sheet is ever handed. */
+    private const val TEXT_LIMIT = 120_000
     private val entries = ArrayDeque<Entry>()
     private val stamp = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -33,7 +44,9 @@ object Journal {
 
     @Synchronized
     fun record(command: String, code: Int, output: String) {
-        val entry = Entry(stamp.format(Date()), command, code, output)
+        val shown = if (command.length <= COMMAND_LIMIT) command
+        else command.take(COMMAND_LIMIT) + " … (" + command.length + " characters, cut here)"
+        val entry = Entry(stamp.format(Date()), shown, code, output)
         entries.addLast(entry)
         while (entries.size > KEEP) entries.removeFirst()
         runCatching {
@@ -57,12 +70,20 @@ object Journal {
      */
     @Synchronized
     fun text(): String {
-        val fromFile = runCatching { file?.takeIf { it.exists() }?.readText() }.getOrNull().orEmpty()
-        if (fromFile.isNotBlank()) return fromFile
-        return entries.joinToString("\n\n") { entry ->
-            "${entry.at}  exit ${entry.code}\n  ${entry.command}\n" +
-                entry.output.take(OUTPUT_LIMIT).ifBlank { "  (no output)" }
-        }
+        val whole = runCatching { file?.takeIf { it.exists() }?.readText() }.getOrNull().orEmpty()
+            .ifBlank {
+                entries.joinToString("\n\n") { entry ->
+                    "${entry.at}  exit ${entry.code}\n  ${entry.command}\n" +
+                        entry.output.take(OUTPUT_LIMIT).ifBlank { "  (no output)" }
+                }
+            }
+        // A log sheet draws this text, and a text layout over megabytes is what took
+        // the process down once: every pass allocates for the whole string, and a
+        // journal that had grown without bound made that a multi-megabyte allocation
+        // per frame. The last part is what matters when something goes wrong, so the
+        // cut keeps the end and says how much is not shown.
+        if (whole.length <= TEXT_LIMIT) return whole
+        return "(${whole.length - TEXT_LIMIT} characters cut from the start)\n\n" + whole.takeLast(TEXT_LIMIT)
     }
 
     @Synchronized

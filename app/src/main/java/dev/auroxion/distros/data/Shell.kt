@@ -25,6 +25,9 @@ object Shell {
     // "[1;31m" arrives as plain text and its brackets must go too.
     private val SGR_LEFTOVER = Regex("\\[[0-9;]{1,10}[mK]")
 
+    /** The most output kept from one command. The rest is dropped as it arrives. */
+    private const val OUTPUT_CAP = 128 * 1024
+
     fun plain(text: String): String = text
         .replace(ANSI, "")
         .replace(ANSI_OSC, "")
@@ -36,6 +39,21 @@ object Shell {
         val result = raw.copy(output = plain(raw.output))
         Journal.record(command, result.code, result.output)
         result
+    }
+
+    /**
+     * The same, for a command whose text is not worth keeping.
+     *
+     * A file pushed into a container travels as a long argument, and the journal keeps
+     * every command it is given, in memory and on disk. Pushing a two megabyte library
+     * in chunks through [su] therefore left megabytes of base64 in the journal, which
+     * is both unreadable and a memory cost on a phone that is already running a
+     * container. The transfer's own journal line, written by its caller, says what
+     * happened; the bytes do not need to be there.
+     */
+    suspend fun quiet(command: String, timeoutMs: Long = 25_000): ShellResult = withContext(Dispatchers.IO) {
+        val raw = runShell(command, timeoutMs)
+        raw.copy(output = plain(raw.output))
     }
 
     /**
@@ -66,7 +84,14 @@ object Shell {
                         while (true) {
                             val n = r.read(buf)
                             if (n <= 0) break
-                            synchronized(buffer) { buffer.append(buf, 0, n) }
+                            synchronized(buffer) {
+                                buffer.append(buf, 0, n)
+                                // A child that keeps printing is a child that will fill
+                                // memory: a server spewing an error per frame did exactly
+                                // that. Only the tail is ever read, so the head is
+                                // dropped once the buffer is past the cap.
+                                if (buffer.length > OUTPUT_CAP) buffer.delete(0, buffer.length - OUTPUT_CAP)
+                            }
                         }
                     }
                 } catch (_: Throwable) {

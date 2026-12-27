@@ -42,6 +42,13 @@ object WlrootsLib {
     const val BACKUP_SUFFIX = ".distros-orig"
 
     /**
+     * How much of the asset is read, and sent, at a time. One chunk is one short shell
+     * argument: 64 KB of bytes becomes about 87 KB of base64, which is the whole of
+     * this transfer's memory cost, whatever the size of the library.
+     */
+    private const val CHUNK = 64 * 1024
+
+    /**
      * Puts the library in place, once, and says what it found and what it did.
      *
      * Nothing is rewritten on a relaunch: a container that already carries this build
@@ -64,49 +71,9 @@ object WlrootsLib {
         if (sha256In(name, FILE) == SHA256) {
             return "wlroots: this app's own copy is in place at $FILE"
         }
-
-        val bytes = runCatching { context.assets.open(ASSET).use { it.readBytes() } }.getOrNull()
-            ?: return null
-
-        Shell.su("${Ds.BIN} --name='$name' run 'rm -f /tmp/libwlroots.b64'", 30_000)
-        val encoder = java.util.Base64.getEncoder()
-        val chunk = 384 * 1024
-        var offset = 0
-        while (offset < bytes.size) {
-            val end = minOf(offset + chunk, bytes.size)
-            val part = encoder.encodeToString(bytes.copyOfRange(offset, end))
-            val r = Shell.su(
-                "${Ds.BIN} --name='$name' run 'printf %s \"$part\" >> /tmp/libwlroots.b64'",
-                60_000,
-            )
-            if (!r.ok) {
-                Journal.record(
-                    "wlroots library for '$name'",
-                    1,
-                    "pushing the library stopped at byte $offset: ${r.output.take(160)}",
-                )
-                return null
-            }
-            offset = end
-        }
-
-        val put = Shell.su(
-            "${Ds.BIN} --name='$name' run 'mkdir -p $DIR && chmod 755 $DIR && " +
-                "base64 -d /tmp/libwlroots.b64 > $FILE && rm -f /tmp/libwlroots.b64 && chmod 644 $FILE && " +
-                "echo __PUT__'",
-            120_000,
-        )
-        if (!put.output.contains("__PUT__")) {
-            Journal.record("wlroots library for '$name'", 1, put.output.take(300))
-            return null
-        }
-        val after = sha256In(name, FILE)
-        if (after != SHA256) {
-            Journal.record(
-                "wlroots library for '$name'",
-                1,
-                "after the copy $FILE hashes to ${after.ifBlank { "nothing" }}, not $SHA256",
-            )
+        val pushed = push(name, FILE, context)
+        if (pushed != null) {
+            Journal.record("wlroots library for '$name'", 1, pushed)
             return null
         }
         Journal.record(
@@ -115,6 +82,73 @@ object WlrootsLib {
             "$FILE is in place, sha256 $SHA256, out of this app's own assets",
         )
         return "wlroots: this app's own copy is in place at $FILE"
+    }
+
+    /**
+     * Streams the copy this app carries into the container and renames it into place.
+     *
+     * Nothing bigger than one chunk is ever held: the asset is read a chunk at a time
+     * from the AssetManager and each chunk goes over as its own short argument, so the
+     * whole library is never in memory, never a byte array of its own, and never in
+     * the journal. The bytes land in `<target>.distros-new` beside the target, are
+     * checked by sha256 there, and only then are renamed over it: a process killed
+     * mid-copy, or a failed chunk, leaves the file that was there untouched.
+     *
+     * Returns null when the file is in place and matches, or what went wrong.
+     */
+    private suspend fun push(name: String, target: String, context: Context): String? {
+        val staged = "$target.distros-new"
+        val stream = runCatching { context.assets.open(ASSET) }.getOrNull()
+            ?: return "the copy this app carries is missing from this install, so nothing was written"
+        Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged.b64 $staged'", 30_000)
+        var sent = 0L
+        try {
+            stream.use { input ->
+                val buffer = ByteArray(CHUNK)
+                while (true) {
+                    var filled = 0
+                    while (filled < buffer.size) {
+                        val read = input.read(buffer, filled, buffer.size - filled)
+                        if (read <= 0) break
+                        filled += read
+                    }
+                    if (filled <= 0) break
+                    val part = android.util.Base64.encodeToString(
+                        if (filled == buffer.size) buffer else buffer.copyOf(filled),
+                        android.util.Base64.NO_WRAP,
+                    )
+                    val r = Shell.quiet(
+                        "${Ds.BIN} --name='$name' run 'printf %s \"$part\" >> $staged.b64'",
+                        60_000,
+                    )
+                    if (!r.ok) {
+                        Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged.b64 $staged'", 30_000)
+                        return "pushing the library stopped after $sent bytes (${r.output.take(120)}), so nothing was changed"
+                    }
+                    sent += filled
+                    if (filled < buffer.size) break
+                }
+            }
+        } finally {
+            runCatching { stream.close() }
+        }
+        val finish = Shell.quiet(
+            "${Ds.BIN} --name='$name' run 'base64 -d $staged.b64 > $staged && rm -f $staged.b64 && " +
+                "chmod 644 $staged && sha256sum $staged | cut -d\" \" -f1'",
+            120_000,
+        )
+        val got = finish.output.lines().map { it.trim() }
+            .firstOrNull { it.length == 64 && it.all { c -> c.isDigit() || c in 'a'..'f' } }.orEmpty()
+        if (got != SHA256) {
+            Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged'", 30_000)
+            return "the copy that arrived hashes to ${got.ifBlank { "nothing" }}, not $SHA256, so nothing was changed"
+        }
+        val move = Shell.quiet("${Ds.BIN} --name='$name' run 'mv -f $staged $target && echo __MOVED__'", 30_000)
+        if (!move.output.contains("__MOVED__")) {
+            Shell.quiet("${Ds.BIN} --name='$name' run 'rm -f $staged'", 30_000)
+            return "the checked copy could not be renamed to $target (${move.output.trim().take(120)}), so nothing was changed"
+        }
+        return null
     }
 
     /**
@@ -151,8 +185,13 @@ object WlrootsLib {
             append("  cp -p \"\$target\" \"\$target").append(BACKUP_SUFFIX).append("\" || { echo \"__NOBACKUP__ \$target\"; exit 1; }\n")
             append("fi\n")
             append("bsha=\$(sha256sum \"\$target").append(BACKUP_SUFFIX).append("\" 2>/dev/null | cut -d' ' -f1)\n")
-            append("cp -f \"\$OUR_FILE\" \"\$target\" || { echo \"__NOCOPY__ \$target\"; exit 1; }\n")
-            append("chmod 644 \"\$target\"\n")
+            append("# Staged beside the target and renamed over it: a copy killed half way\n")
+            append("# leaves the file that was there untouched, never a truncated library.\n")
+            append("cp -f \"\$OUR_FILE\" \"\$target.distros-new\" || { echo \"__NOCOPY__ \$target\"; exit 1; }\n")
+            append("chmod 644 \"\$target.distros-new\"\n")
+            append("ssha=\$(sha256sum \"\$target.distros-new\" 2>/dev/null | cut -d' ' -f1)\n")
+            append("if [ \"\$ssha\" != \"\$OUR_SHA\" ]; then rm -f \"\$target.distros-new\"; echo \"__BADSTAGE__ \$target \$ssha\"; exit 1; fi\n")
+            append("mv -f \"\$target.distros-new\" \"\$target\" || { echo \"__NOCOPY__ \$target\"; exit 1; }\n")
             append("nsha=\$(sha256sum \"\$target\" 2>/dev/null | cut -d' ' -f1)\n")
             append("echo \"__DONE__ \$target \$bsha \$nsha\"\n")
         }

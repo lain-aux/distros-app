@@ -304,10 +304,54 @@ object VirglServer {
             )
         }
 
-        // One program, one path, one process: the binary this app ships.
-        val bin = binaryPath(context)
-        val libDir = File(binaryPath(context)).parent ?: ""
+        // One program, one path, one process: the binary this app ships, staged
+        // together with the two libraries it needs.
+        //
+        // The server is a file in the app's native library directory, and that
+        // directory is not a place a root shell's child may resolve libraries from:
+        // Android's linker only honours a search path the process's namespace
+        // permits, and /data/app is not one of them. The server's own $ORIGIN
+        // RUNPATH is enough for libvirglrenderer.so, which sits beside it, but
+        // RUNPATH is not inherited: libvirglrenderer's own NEEDED libepoxy.so had
+        // nowhere to look, and the exec died with
+        //   CANNOT LINK EXECUTABLE "linker64": library "libepoxy.so" not found
+        // before the server ever ran. So all three are copied into this app's own
+        // directory under /data/local/tmp, which the namespace does permit, and the
+        // server is started from there.
+        val nativeDir = File(context.applicationInfo.nativeLibraryDir).absolutePath
+        val bin = "$SHARED_HOST_DIR/$LIB"
+        val libDir = SHARED_HOST_DIR
         val tries = (waitMs / 200).coerceAtLeast(1)
+        val staged = Shell.su(
+            "mkdir -p '$SHARED_HOST_DIR' && chmod 0755 '$SHARED_HOST_DIR' && " +
+                "for f in $LIB libvirglrenderer.so libepoxy.so; do " +
+                "cp -f '$nativeDir'/\$f '$SHARED_HOST_DIR'/\$f && chmod 0755 '$SHARED_HOST_DIR'/\$f || echo __MISSING__\$f; done; " +
+                "echo __EPOXY__\$(sha256sum '$SHARED_HOST_DIR'/libepoxy.so 2>/dev/null | cut -d' ' -f1); " +
+                "echo __STAGED__\$(ls '$SHARED_HOST_DIR' | tr '\n' ' ')",
+            40_000,
+        ).output
+        val missing = staged.lines().firstOrNull { it.contains("__MISSING__") }?.substringAfter("__MISSING__")?.trim()
+        if (missing != null) {
+            Journal.record(
+                "VirGL server libraries",
+                1,
+                "$missing could not be staged into $SHARED_HOST_DIR, so the server would fail to link",
+            )
+            return state(context).copy(
+                phase = Phase.Failed,
+                log = "$missing is missing from this install, so the server cannot start.",
+            )
+        }
+        Journal.record(
+            "VirGL server libraries",
+            0,
+            "staged into $SHARED_HOST_DIR and loaded from there: $LIB, libvirglrenderer.so, " +
+                "libepoxy.so (sha256 " +
+                (staged.lines().firstOrNull { it.contains("__EPOXY__") }
+                    ?.substringAfter("__EPOXY__")?.trim().orEmpty().ifBlank { "unreadable" }) +
+                "). The app's native library directory is not a path a root shell's child may " +
+                "resolve from, which is why they are copied here first.",
+        )
 
         // The socket path is stated on the command line rather than left to the
         // binary's compiled-in default, and TMPDIR is set to the same directory,
