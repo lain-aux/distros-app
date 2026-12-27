@@ -254,7 +254,7 @@ object WlrootsLib {
         }
     }
 
-    suspend fun evidence(name: String): String {
+    suspend fun evidence(name: String, command: String? = null): String {
         val pid = Shell.su("${Ds.BIN} --name='$name' run 'cat /tmp/zygone-desktop.pid 2>/dev/null'", 20_000)
             .output.lines().map { it.trim() }
             .firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) }.orEmpty()
@@ -267,6 +267,7 @@ object WlrootsLib {
         // The process that has it mapped, not the pid the launcher wrote: the
         // compositor sits behind a shell and a wrapper in this image, so the pid in
         // the pid file is the shell's, and reading that one's maps proved nothing.
+        val base = command?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: ""
         val script = """
 #!/bin/sh
 echo "__PIDFILE__ $pid"
@@ -277,6 +278,16 @@ for m in /proc/[0-9]*/maps; do
   echo "__MAP__ ${'$'}p | $(tr '\0' ' ' < /proc/${'$'}p/cmdline 2>/dev/null | cut -c1-120) | $(grep -m1 'libwlroots' "${'$'}m" | tr -s ' ')"
 done
 echo "__ENDMAPS__"
+# Whether the desktop is still running at all: a check that finds no library in a
+# process that has already exited says nothing about which library it loaded.
+for c in /proc/[0-9]*/cmdline; do
+  [ -r "${'$'}c" ] || continue
+  line=$(tr '\0' ' ' < "${'$'}c" 2>/dev/null | cut -c1-120)
+  case "${'$'}line" in
+    *"$base"*) echo "__LIVE__ ${'$'}{c#/proc/} | ${'$'}line";;
+  esac
+done
+echo "__ENDLIVE__"
 """
         val mapsOut = Shell.su(
             "${Ds.BIN} --name='$name' run sh -c 'echo ${base64(script)} | base64 -d > /tmp/distros-wlroots-maps.sh && " +
@@ -286,10 +297,16 @@ echo "__ENDMAPS__"
         val mapLines = mapsOut.lines().filter { it.contains("__MAP__") }
             .map { it.substringAfter("__MAP__").trim() }
 
+        val liveLines = mapsOut.lines().filter { it.contains("__LIVE__") }
+            .map { it.substringAfter("__LIVE__").trim() }
+
         val loaded = when {
             mapLines.isNotEmpty() -> "wlroots: the desktop loaded it - pid " + mapLines.joinToString(" ; pid ")
-            else -> "wlroots: no process in the container has libwlroots mapped" +
-                (if (pid.isBlank()) ", and the launch left no pid to read" else " (the launcher's pid was $pid)")
+            liveLines.isEmpty() -> "wlroots: the compositor had already exited when this ran, so this line says nothing " +
+                "about which library it loaded" +
+                (if (pid.isBlank()) "; the launch left no pid to read" else " (the launcher's pid was $pid)")
+            else -> "wlroots: the desktop is running (pid ${liveLines.joinToString(" ; pid ")}) but no process in the " +
+                "container has libwlroots mapped, so it carries wlroots inside the binary rather than loading it"
         }
 
         val deps = when {
