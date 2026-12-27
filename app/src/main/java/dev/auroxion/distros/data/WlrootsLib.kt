@@ -229,8 +229,15 @@ object WlrootsLib {
             append("OUR_DIR=").append(DIR).append("\n")
             append("OUR_FILE=").append(FILE).append("\n")
             append("OUR_SHA=").append(SHA256).append("\n")
+            // Backups are excluded from the search: the pattern that matches the library
+            // also matched the copies this script makes of it, so it backed up its own
+            // backups until the directory held ten levels of them.
             append("found=\$(find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /run \\) -prune -o " +
-                "-name 'libwlroots-0.20.so*' -print 2>/dev/null | head -n 20)\n")
+                "\\! -name '*.distros-orig*' \\! -name '*.distros-new' -name 'libwlroots-0.20.so*' -print 2>/dev/null | head -n 20)\n")
+            // One-time cleanup of the chains an earlier build made, keeping the single
+            // real backup that sits next to each library.
+            append("for b in \$(find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /run \\) -prune -o " +
+                "-name '*.distros-orig.distros-orig*' -print 2>/dev/null | head -n 40); do rm -f \"\$b\"; done\n")
             append("echo \"__FOUND__ \$(echo \$found | tr '\\n' ' ')\"\n")
             append("for f in \$found; do\n")
             append("  case \"\$f\" in \"\$OUR_DIR\"/*) echo \"__SKIP__ \$f\"; continue;; esac\n")

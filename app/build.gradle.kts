@@ -12,8 +12,13 @@ android {
         applicationId = "dev.auroxion.distros"
         minSdk = 31
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        // Every build has to be a different version, or an install can silently stay
+        // the old one: a package with the same versionCode and versionName is treated
+        // as the same app, and a stale install survives several releases unnoticed.
+        // Minutes since the epoch are monotonic, so each build is newer than the last.
+        val buildMinutes = (System.currentTimeMillis() / 60_000L).toInt()
+        versionCode = buildMinutes
+        versionName = "1.0." + buildMinutes
         // The VirGL server shipped here is arm64. Nothing else has one, so no
         // other ABI is claimed.
         ndk {

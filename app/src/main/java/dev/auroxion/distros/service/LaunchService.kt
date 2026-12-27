@@ -247,7 +247,12 @@ class LaunchService : Service() {
                 Journal.record(
                     "launch requested for '$name' from ${intent.getStringExtra(EXTRA_ORIGIN) ?: "unknown"}",
                     0,
-                    "",
+                    // Which build ran, in the log itself: a stale install and a fresh one
+                    // are indistinguishable otherwise, and that cost us several rounds.
+                    "app " + runCatching {
+                        val info = packageManager.getPackageInfo(packageName, 0)
+                        info.versionName + " (" + info.longVersionCode + ")"
+                    }.getOrDefault("version unreadable") + ", wlroots " + WlrootsLib.SHA256.take(8),
                 )
                 Registry.launch(LaunchState(name, LaunchStage.Preflight, "Checking root, Droidspaces and the container"))
                 notify(buildNotification(name, "Preflight", showActions = false))
