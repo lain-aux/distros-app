@@ -152,48 +152,49 @@ object WlrootsLib {
     }
 
     /**
-     * The library the container's package manager installed, replaced by this build.
+     * Every libwlroots-0.20.so in the container, replaced by this build.
      *
-     * The original is copied to `<path>.distros-orig` once, before the first replace,
-     * and that copy is verified by hash before anything is written over the original.
-     * A second run that finds this build already there writes nothing at all, and a
-     * run that finds a backup from an earlier one keeps that backup rather than
-     * stacking another.
+     * A fixed list of directories was not enough. A compositor may carry a DT_RPATH
+     * pointing at the directory it was built against, and RPATH is searched before
+     * LD_LIBRARY_PATH, so the file at that path is what decides which library it
+     * loads. The search is the container's own `find` over its root filesystem,
+     * symlinks are resolved first, and the original at each resolved path is copied
+     * once to `<path>.distros-orig` before anything is written over it.
+     *
+     * Always journaled, including when nothing was found: one line naming what was
+     * searched, what was found, and the sha256 now at each path.
      */
     private suspend fun replacePackaged(name: String): String {
         val script = buildString {
             append("#!/bin/sh\n")
-            append("# Written by Distros. Puts the app's wlroots build where the container's\n")
-            append("# package manager put its own, keeping the original beside it once.\n")
+            append("# Written by Distros. Puts the app's wlroots build where the container's own\n")
+            append("# libraries live, keeping each original beside it once.\n")
             append("set -u\n")
+            append("OUR_DIR=").append(DIR).append("\n")
             append("OUR_FILE=").append(FILE).append("\n")
             append("OUR_SHA=").append(SHA256).append("\n")
-            append("target=''\n")
-            append("for d in /usr/lib /usr/lib64 /lib /usr/local/lib /usr/lib/aarch64-linux-gnu /lib/aarch64-linux-gnu; do\n")
-            append("  for f in \"\$d/libwlroots-0.20.so\" \"\$d\"/libwlroots-0.20.so.*; do\n")
-            append("    [ -e \"\$f\" ] || continue\n")
-            append("    [ \"\$f\" = \"\$OUR_FILE\" ] && continue\n")
-            append("    target=\"\$f\"\n")
-            append("    break\n")
-            append("  done\n")
-            append("  [ -n \"\$target\" ] && break\n")
+            append("found=\$(find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /run \\) -prune -o " +
+                "-name 'libwlroots-0.20.so*' -print 2>/dev/null | head -n 20)\n")
+            append("echo \"__FOUND__ \$(echo \$found | tr '\\n' ' ')\"\n")
+            append("for f in \$found; do\n")
+            append("  case \"\$f\" in \"\$OUR_DIR\"/*) echo \"__SKIP__ \$f\"; continue;; esac\n")
+            append("  [ -f \"\$f\" ] || continue\n")
+            append("  real=\$(readlink -f \"\$f\" 2>/dev/null || echo \"\$f\")\n")
+            append("  cur=\$(sha256sum \"\$real\" 2>/dev/null | cut -d' ' -f1)\n")
+            append("  if [ \"\$cur\" = \"\$OUR_SHA\" ]; then echo \"__ALREADY__ \$f -> \$real\"; continue; fi\n")
+            append("  if [ ! -e \"\$real").append(BACKUP_SUFFIX).append("\" ]; then\n")
+            append("    cp -p \"\$real\" \"\$real").append(BACKUP_SUFFIX).append("\" || { echo \"__NOBACKUP__ \$real\"; continue; }\n")
+            append("  fi\n")
+            append("  bsha=\$(sha256sum \"\$real").append(BACKUP_SUFFIX).append("\" 2>/dev/null | cut -d' ' -f1)\n")
+            append("  cp -f \"\$OUR_FILE\" \"\$real.distros-new\" || { echo \"__NOCOPY__ \$real\"; continue; }\n")
+            append("  chmod 644 \"\$real.distros-new\"\n")
+            append("  ssha=\$(sha256sum \"\$real.distros-new\" 2>/dev/null | cut -d' ' -f1)\n")
+            append("  if [ \"\$ssha\" != \"\$OUR_SHA\" ]; then rm -f \"\$real.distros-new\"; echo \"__BADSTAGE__ \$real \$ssha\"; continue; fi\n")
+            append("  mv -f \"\$real.distros-new\" \"\$real\" || { echo \"__NOCOPY__ \$real\"; continue; }\n")
+            append("  nsha=\$(sha256sum \"\$real\" 2>/dev/null | cut -d' ' -f1)\n")
+            append("  echo \"__DONE__ \$f -> \$real \$bsha \$nsha\"\n")
             append("done\n")
-            append("if [ -z \"\$target\" ]; then echo __NONE__; exit 0; fi\n")
-            append("cur=\$(sha256sum \"\$target\" 2>/dev/null | cut -d' ' -f1)\n")
-            append("if [ \"\$cur\" = \"\$OUR_SHA\" ]; then echo \"__ALREADY__ \$target\"; exit 0; fi\n")
-            append("if [ ! -e \"\$target").append(BACKUP_SUFFIX).append("\" ]; then\n")
-            append("  cp -p \"\$target\" \"\$target").append(BACKUP_SUFFIX).append("\" || { echo \"__NOBACKUP__ \$target\"; exit 1; }\n")
-            append("fi\n")
-            append("bsha=\$(sha256sum \"\$target").append(BACKUP_SUFFIX).append("\" 2>/dev/null | cut -d' ' -f1)\n")
-            append("# Staged beside the target and renamed over it: a copy killed half way\n")
-            append("# leaves the file that was there untouched, never a truncated library.\n")
-            append("cp -f \"\$OUR_FILE\" \"\$target.distros-new\" || { echo \"__NOCOPY__ \$target\"; exit 1; }\n")
-            append("chmod 644 \"\$target.distros-new\"\n")
-            append("ssha=\$(sha256sum \"\$target.distros-new\" 2>/dev/null | cut -d' ' -f1)\n")
-            append("if [ \"\$ssha\" != \"\$OUR_SHA\" ]; then rm -f \"\$target.distros-new\"; echo \"__BADSTAGE__ \$target \$ssha\"; exit 1; fi\n")
-            append("mv -f \"\$target.distros-new\" \"\$target\" || { echo \"__NOCOPY__ \$target\"; exit 1; }\n")
-            append("nsha=\$(sha256sum \"\$target\" 2>/dev/null | cut -d' ' -f1)\n")
-            append("echo \"__DONE__ \$target \$bsha \$nsha\"\n")
+            append("echo __END__\n")
         }
 
         val write = Shell.su(
@@ -203,75 +204,56 @@ object WlrootsLib {
             30_000,
         )
         if (!write.output.contains("__WROTE__")) {
-            Journal.record("wlroots in place of the container's own for '$name'", 1, write.output.take(300))
+            Journal.record(
+                "wlroots in place of the container's own for '$name'",
+                1,
+                "the setup script could not be written into the container, so nothing was searched or replaced: " +
+                    write.output.take(200),
+            )
             return "wlroots: the setup script could not be written into the container, so the package's own library is untouched."
         }
 
-        val out = Shell.su("${Ds.BIN} --name='$name' run sh /tmp/distros-wlroots.sh", 60_000).output
-        val done = out.lines().firstOrNull { it.contains("__DONE__") }
-        val already = out.lines().firstOrNull { it.contains("__ALREADY__") }
+        val out = Shell.su("${Ds.BIN} --name='$name' run sh /tmp/distros-wlroots.sh", 90_000).output
+        val foundLine = out.lines().firstOrNull { it.contains("__FOUND__") }
+            ?.substringAfter("__FOUND__")?.trim().orEmpty()
+        val done = out.lines().filter { it.contains("__DONE__") }
+        val already = out.lines().filter { it.contains("__ALREADY__") }
+        val failed = out.lines().filter {
+            it.contains("__NOBACKUP__") || it.contains("__NOCOPY__") || it.contains("__BADSTAGE__")
+        }
 
+        val summary = buildString {
+            append("searched the container's root filesystem for libwlroots-0.20.so*")
+            append(if (foundLine.isBlank()) ", found none" else ", found: $foundLine")
+            done.forEach { line ->
+                val parts = line.substringAfter("__DONE__").trim().split(" ")
+                val shown = parts.getOrNull(0).orEmpty()
+                val real = parts.getOrNull(1).orEmpty()
+                val bsha = parts.getOrNull(2).orEmpty()
+                val nsha = parts.getOrNull(3).orEmpty()
+                append(" · replaced $shown (-> $real, now sha256 ${nsha.ifBlank { "unreadable" }}), original kept at $real$BACKUP_SUFFIX")
+                if (bsha.isNotBlank()) append(" (sha256 $bsha)")
+            }
+            already.forEach { line ->
+                append(" · already this build: ${line.substringAfter("__ALREADY__").trim()}")
+            }
+            failed.forEach { line -> append(" · failed: ${line.trim()}") }
+        }
+        Journal.record(
+            "wlroots in place of the container's own for '$name'",
+            if (failed.isEmpty()) 0 else 1,
+            summary,
+        )
         return when {
-            done != null -> {
-                val parts = done.substringAfter("__DONE__").trim().split(" ")
-                val target = parts.getOrNull(0).orEmpty()
-                val backupSha = parts.getOrNull(1).orEmpty()
-                val newSha = parts.getOrNull(2).orEmpty()
-                val kept = "$target$BACKUP_SUFFIX"
-                val verified = newSha == SHA256
-                Journal.record(
-                    "wlroots in place of the container's own for '$name'",
-                    if (verified) 0 else 1,
-                    "$target now holds this app's build (sha256 ${newSha.ifBlank { "unreadable" }}). " +
-                        "The file that was there is kept at $kept" +
-                        (if (backupSha.isNotBlank()) " (sha256 $backupSha)" else "") +
-                        "; to put it back: cp -p $kept $target",
-                )
-                if (verified) {
-                    "wlroots: replaced $target with this build; the original is kept at $kept" +
-                        (if (backupSha.isNotBlank()) " (sha256 $backupSha)" else "")
-                } else {
-                    "wlroots: $target was written but does not hash to this build, so nothing claims it is ours"
-                }
-            }
-            already != null -> {
-                val target = already.substringAfter("__ALREADY__").trim()
-                val kept = "$target$BACKUP_SUFFIX"
-                val hasBackup = Shell.su(
-                    "${Ds.BIN} --name='$name' run 'test -e $kept && echo yes || echo no'",
-                    20_000,
-                ).output.contains("yes")
-                Journal.record(
-                    "wlroots in place of the container's own for '$name'",
-                    0,
-                    "$target already holds this app's build, so nothing was written" +
-                        (if (hasBackup) "; the file that was there is kept at $kept" else ""),
-                )
-                "wlroots: $target already holds this build, so nothing was written" +
-                    (if (hasBackup) "; the original is kept at $kept" else "")
-            }
-            out.contains("__NONE__") -> {
-                Journal.record(
-                    "wlroots in place of the container's own for '$name'",
-                    0,
-                    "this container has no libwlroots-0.20.so of its own, so nothing was replaced; " +
-                        "the desktop reaches this build through LD_LIBRARY_PATH instead",
-                )
-                "wlroots: the container has no wlroots of its own, so this build is reached through LD_LIBRARY_PATH"
-            }
-            else -> {
-                Journal.record("wlroots in place of the container's own for '$name'", 1, out.trim().take(300))
-                "wlroots: the replacement did not finish (${out.trim().take(160)}), so the package's own library is untouched"
-            }
+            done.isNotEmpty() -> "wlroots: replaced " +
+                done.joinToString("; ") { it.substringAfter("__DONE__").trim().substringBefore(" ") } +
+                " with this build; each original is kept beside it as $BACKUP_SUFFIX"
+            already.isNotEmpty() -> "wlroots: the container's own libwlroots is already this build"
+            foundLine.isBlank() -> "wlroots: no libwlroots-0.20.so anywhere in the container; this build is reached through LD_LIBRARY_PATH"
+            else -> "wlroots: found $foundLine but nothing was replaced (${failed.joinToString("; ").take(160)})"
         }
     }
 
-    /**
-     * Which library the desktop actually loaded, and whether the build it was given can
-     * even load. The first is /proc/<pid>/maps of the compositor this launch started;
-     * the second is ldd on both copies, which is the only way to see a missing shared
-     * library before the desktop dies with "cannot open shared object".
-     */
     suspend fun evidence(name: String): String {
         val pid = Shell.su("${Ds.BIN} --name='$name' run 'cat /tmp/zygone-desktop.pid 2>/dev/null'", 20_000)
             .output.lines().map { it.trim() }
@@ -282,18 +264,32 @@ object WlrootsLib {
             40_000,
         ).output.trim().lines().filter { it.contains("not found") }
 
-        val maps: List<String> = if (pid.isBlank()) emptyList() else Shell.su(
-            "${Ds.BIN} --name='$name' run 'grep -m 3 libwlroots /proc/$pid/maps 2>/dev/null'",
-            20_000,
-        ).output.trim().lines().filter { it.contains("libwlroots") }
+        // The process that has it mapped, not the pid the launcher wrote: the
+        // compositor sits behind a shell and a wrapper in this image, so the pid in
+        // the pid file is the shell's, and reading that one's maps proved nothing.
+        val script = """
+#!/bin/sh
+echo "__PIDFILE__ $pid"
+for m in /proc/[0-9]*/maps; do
+  grep -q 'libwlroots' "${'$'}m" 2>/dev/null || continue
+  p=${'$'}{m#/proc/}
+  p=${'$'}{p%/maps}
+  echo "__MAP__ ${'$'}p | $(tr '\0' ' ' < /proc/${'$'}p/cmdline 2>/dev/null | cut -c1-120) | $(grep -m1 'libwlroots' "${'$'}m" | tr -s ' ')"
+done
+echo "__ENDMAPS__"
+"""
+        val mapsOut = Shell.su(
+            "${Ds.BIN} --name='$name' run sh -c 'echo ${base64(script)} | base64 -d > /tmp/distros-wlroots-maps.sh && " +
+                "chmod 755 /tmp/distros-wlroots-maps.sh && sh /tmp/distros-wlroots-maps.sh'",
+            40_000,
+        ).output
+        val mapLines = mapsOut.lines().filter { it.contains("__MAP__") }
+            .map { it.substringAfter("__MAP__").trim() }
 
-        val loaded = if (maps.isEmpty()) {
-            "wlroots: /proc/$pid/maps has no libwlroots line" + when {
-                pid.isBlank() -> ", and the launch left no pid to read"
-                else -> ", so this desktop did not load the library"
-            }
-        } else {
-            "wlroots: the desktop loaded it - " + maps.first().trim().replace(Regex("\\s+"), " ")
+        val loaded = when {
+            mapLines.isNotEmpty() -> "wlroots: the desktop loaded it - pid " + mapLines.joinToString(" ; pid ")
+            else -> "wlroots: no process in the container has libwlroots mapped" +
+                (if (pid.isBlank()) ", and the launch left no pid to read" else " (the launcher's pid was $pid)")
         }
 
         val deps = when {
@@ -302,7 +298,7 @@ object WlrootsLib {
                 missing.joinToString("; ") { it.trim().replace(Regex("\\s+"), " ") }
         }
 
-        Journal.record("wlroots loaded by the desktop for '$name'", if (maps.isEmpty()) 1 else 0, loaded)
+        Journal.record("wlroots loaded by the desktop for '$name'", if (mapLines.isEmpty()) 1 else 0, loaded)
         Journal.record("wlroots dependencies for '$name'", if (missing.isEmpty()) 0 else 1, deps)
         return loaded + "\n" + deps
     }
