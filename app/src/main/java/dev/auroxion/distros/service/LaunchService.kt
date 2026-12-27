@@ -1013,7 +1013,7 @@ class LaunchService : Service() {
                 // The wlroots this app carries goes in before the start, and only for
                 // the launch that asks for it: its own directory, never over a file the
                 // container's package manager owns.
-                if (virglPath && plan.wlroots) {
+                if (plan.wlroots) {
                     val libNote = WlrootsLib.ensure(name, applicationContext)
                     desktopNote = listOf(desktopNote, libNote).filter { it.isNotBlank() }.joinToString(" ")
                 }
@@ -1036,7 +1036,7 @@ class LaunchService : Service() {
                         (if (ownershipNote.isBlank()) "" else "\n$ownershipNote") +
                         "\n$sandboxNote" +
                         (if (desktopLog.isBlank()) "" else "\nIts own log:\n$desktopLog") +
-                        (if (virglPath && plan.wlroots) "\n" + WlrootsLib.evidence(name) else "")
+                        (if (plan.wlroots) "\n" + WlrootsLib.evidence(name) else "")
                 }
             }
         }
@@ -1364,12 +1364,15 @@ class LaunchService : Service() {
                 }
             }
 
-            // A wlroots desktop on the VirGL path draws through a driver that cannot
-            // hand out dma-bufs, so the library this app carries is put in front of the
-            // container's own and told to render through shared memory. Both lines are
-            // set here, on the desktop's own environment, and nowhere else: a launch
-            // that is not VirGL, and a desktop that is not wlroots, never see them.
-            if (virglPath && plan.wlroots && plan.command != null) {
+            // A wlroots desktop on this phone draws through a driver that cannot hand
+            // out dma-bufs: with virpipe there is no native handle, and the software
+            // EGL device has no import path either. Either way the GLES2 renderer is
+            // refused for want of EGL_EXT_image_dma_buf_import, so the library this app
+            // carries is put in front of the container's own and told to render through
+            // shared memory. Both lines are set here, on the desktop's own environment,
+            // and nowhere else: a desktop that is not wlroots never sees them, and a
+            // container with no wlroots of its own gets them from the side directory.
+            if (plan.wlroots && plan.command != null) {
                 plan = plan.copy(
                     env = plan.env +
                         // Appended, not replaced: an image that sets its own search path
@@ -1382,7 +1385,7 @@ class LaunchService : Service() {
                 Journal.record(
                     "wlroots shared-memory output for '$name'",
                     0,
-                    "this launch draws through virpipe, which has no EGL_EXT_image_dma_buf_import, so " +
+                    "this desktop cannot get EGL_EXT_image_dma_buf_import on this phone, so " +
                         "WLR_RENDERER_SHM=1 and ${WlrootsLib.DIR} ahead of the container's own wlroots",
                 )
             }
