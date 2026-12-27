@@ -272,6 +272,14 @@ object VirglServer {
                 "i=0; while [ ! -S '$SOCKET' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
                 "echo __PID__\$(cat /data/local/tmp/distros-virgl.pid 2>/dev/null); " +
                 "if [ -S '$SOCKET' ]; then echo __SOCK__yes; else echo __SOCK__no; fi; " +
+                // The socket file itself, not only the directory: connecting to a unix
+                // socket needs write permission on the socket, and the server creates
+                // it with its own umask (0755), which the container's desktop user
+                // does not have. A client that cannot connect fails much later, in
+                // mesa, with an error that never names the permission.
+                "if [ -S '$SOCKET' ]; then if chmod 0777 '$SOCKET' 2>$SOCKET_DIR/.chmod.err; then " +
+                "echo __SOCKMODE__\$(stat -c %a '$SOCKET' 2>/dev/null); " +
+                "else echo __CHMODFAIL__\$(cat $SOCKET_DIR/.chmod.err 2>/dev/null); fi; fi; " +
                 "p=\$(cat /data/local/tmp/distros-virgl.pid 2>/dev/null); " +
                 "if [ -n \"\$p\" ] && kill -0 \"\$p\" 2>/dev/null; then echo __ALIVE__yes; else echo __ALIVE__no; fi; " +
                 "echo __LOG__; head -n 20 $LOG 2>/dev/null",
@@ -281,6 +289,20 @@ object VirglServer {
             lastFailure = null
             lastLog = ""
             Journal.record("VirGL server listening on $SOCKET", 0, serverLines(first.output))
+            val mode = first.output.lines().firstOrNull { it.startsWith("__SOCKMODE__") }
+                ?.removePrefix("__SOCKMODE__")?.trim().orEmpty()
+            val refused = first.output.lines().firstOrNull { it.startsWith("__CHMODFAIL__") }
+                ?.removePrefix("__CHMODFAIL__")?.trim().orEmpty()
+            Journal.record(
+                "VirGL socket opened for every user",
+                if (refused.isNotEmpty()) 1 else 0,
+                when {
+                    refused.isNotEmpty() ->
+                        "chmod 0777 on $SOCKET was refused ($refused), so a client that is not root cannot connect"
+                    mode.isNotEmpty() -> "$SOCKET is mode $mode, so any user in the container can connect"
+                    else -> "$SOCKET was chmod 0777; its mode was not read back"
+                },
+            )
             return state(context)
         }
         val firstWords = serverLines(first.output)

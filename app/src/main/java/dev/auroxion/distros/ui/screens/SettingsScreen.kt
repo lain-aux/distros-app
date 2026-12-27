@@ -266,6 +266,22 @@ fun SettingsScreen(env: NavEnv) {
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
+                    Text("Try virpipe on the software device, next launch", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Off by default. One launch keeps mesa's software EGL device and forces the virpipe driver on top of it, over the socket in the container. If the desktop reports virgl, the GPU is drawing with no DRM node; if it still reports llvmpipe, mesa refused to steer it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = settings.virpipeDiag,
+                    onCheckedChange = { vm.setVirpipeDiag(it) },
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
                     Text("wlroots debug log for the next launch", style = MaterialTheme.typography.titleSmall)
                     Text(
                         "Off by default. When on, the desktop is started with WLR_DEBUG=1, so its log carries the swapchain, commit and present lines. Turn it off again after the run you want to read.",

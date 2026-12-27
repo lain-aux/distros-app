@@ -785,10 +785,11 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
                 // the CPU renderer rather than let every GTK4 app abort trying GL.
                 append("export GSK_RENDERER=cairo\n")
             }
-            // What this desktop needs, set by the app rather than by an image's
-            // wrapper: the app starts the compositor itself now.
-            plan.env.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
+            // The mode's own variables first, then what this desktop or this launch
+            // adds: the more specific one wins, which is what makes a diagnostic able
+            // to override the mode without a second mechanism.
             graphics?.env?.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
+            plan.env.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
             // The two sandboxes the image's own launcher turns off when bwrap cannot
             // work, and only then. Both are real security layers: image decoding and
             // web content run with the desktop user's privileges, which for a root

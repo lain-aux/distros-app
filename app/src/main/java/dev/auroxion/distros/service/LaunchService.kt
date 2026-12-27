@@ -372,57 +372,21 @@ class LaunchService : Service() {
                 // is set before the start, not after: the app flips that one
                 // documented key itself and reads the file back.
                 var virglNote = ""
+                // The virpipe diagnostic: keep mesa's software EGL device (the only one
+                // that initialises without a DRM node) and try to force the gallium
+                // driver on top of it. Off by default, one launch at a time, and it
+                // uses the same socket, bind and server as a VirGL launch so the only
+                // difference is which driver answers.
+                val diagVirpipe = dev.auroxion.distros.data.SafePrefs.bool(
+                    getSharedPreferences("distros", 0), "virpipe_diag", false,
+                )
+                val virglPath = graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL || diagVirpipe
                 // The server, whenever this launch resolves to VirGL. It used to sit
                 // inside the block that flips Droidspaces' own enable_virgl key, so on a
                 // container where that key was already on, nothing started it and nothing
                 // said so: that is why the log had no "listening" and no "not listening".
-                var serverState: dev.auroxion.distros.data.VirglServer.State? = null
-                if (!attachOnly && graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
-                    val server = runCatching {
-                        dev.auroxion.distros.data.VirglServer.ensureRunning(applicationContext)
-                    }.getOrNull()
-                    serverState = server
-                    if (server?.phase != dev.auroxion.distros.data.VirglServer.Phase.Listening) {
-                        Journal.record(
-                            "VirGL server for '$name' is not listening",
-                            1,
-                            (server?.line ?: "the start was not attempted") + " · " +
-                                server?.log?.take(400).orEmpty(),
-                        )
-                        virglNote = "The VirGL server is not listening, so this desktop draws on the CPU: " +
-                            (server?.line ?: "the start was not attempted")
-                    } else {
-                        Journal.record("VirGL server listening before the container start", 0, server.line)
-                        virglNote = "The VirGL server is listening: " + server.line
-                    }
-                }
-                if (!attachOnly && graphics.needsDroidspacesVirgl && graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
-                    // Written before anything starts the container: Droidspaces reads the
-                    // key at start.
-                    val error = dev.auroxion.distros.data.Graphics.setVirgl(name, true, requireStopped = false)
-                    virglNote = (if (virglNote.isBlank()) "" else virglNote + " ") + if (error == null)
-                        "Droidspaces' VirGL was off for this container; the app turned it on and the config reads back enable_virgl=true."
-                    else
-                        "Droidspaces' VirGL could not be turned on ($error), so this launch draws in software."
-                    if (error != null) {
-                        Journal.record("VirGL needed for '$name' but not enabled", 1, error)
-                    }
-                }
-                // The server has to be listening before Droidspaces starts the
-                // container: it looks for the socket at setup time. It ships with the
-                // app, so this does not depend on Termux at all. When it cannot come
-                // up, the launch draws in software instead of handing the compositor
-                // a virpipe that has nothing behind it: that is what killed the
-                // desktop before it could connect to zygone.
-                // The server goes where Droidspaces looks for it on every launch,
-                // not only when this launch resolved to VirGL: a stored Software
-                // choice must not leave Droidspaces unable to start VirGL at all, and
-                // the note has to show the path was really there before the start.
-                // VirGL needs Termux's own package. The app no longer links its copy
-                // there and calls it "in place": a phone without the package is told
-                // exactly that, with the command that installs it.
+                virglNote = virglPrelude(name, graphics, gHost, virglPath, attachOnly, virglNote)
                 val serverNote = ""
-                journalGraphics(name, graphics, gHost, serverState)
                 // Everything below that touches a container goes through droidspacesd
                 // when one is serving, and droidspacesd runs it in its own SELinux
                 // domain. Without it the CLI does the work in this shell's domain and
@@ -494,7 +458,7 @@ class LaunchService : Service() {
                 // container that was already up is exactly the case that used to skip it,
                 // and a restart after zygone attaches would leave its session pointing at
                 // a container that had been replaced.
-                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                if (virglPath) {
                     val bindProblem = ensureVirglBind(name)
                     if (bindProblem != null) return@launch failed(name, LaunchStage.Start, bindProblem)
                 }
@@ -536,7 +500,7 @@ class LaunchService : Service() {
                                     )
                                 )
                                 notify(buildNotification(name, "Starting the container", showActions = false))
-                                val why = startAndWait(name, binds = bindsFor(name, virgl = graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL))
+                                val why = startAndWait(name, binds = bindsFor(name, virgl = virglPath))
                                 if (why != null) return@launch failed(name, LaunchStage.Start, why)
                             }
                         }
@@ -627,7 +591,7 @@ class LaunchService : Service() {
                                 )
                             )
                             notify(buildNotification(name, "Starting the container", showActions = false))
-                            val why = startAndWait(name, binds = bindsFor(name, virgl = graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL))
+                            val why = startAndWait(name, binds = bindsFor(name, virgl = virglPath))
                             if (why != null) return@launch failed(name, LaunchStage.Start, why)
                             stayedUp(name)?.let { return@launch failed(name, LaunchStage.Start, it) }
                         }
@@ -669,46 +633,7 @@ class LaunchService : Service() {
                     }
                 }
 
-                // Software mode, and only for a wlroots renderer: wlroots 0.20 refuses
-                // a GLES2 renderer without a DRM fd ("no DRM FD available" in
-                // render/wlr_renderer.c), and this phone exposes Mali only as /dev/mali0,
-                // which is not a DRM device. WLR_RENDERER_FORCE_SOFTWARE is the one path
-                // that needs no DRM node: wlroots then picks mesa's software EGL device
-                // and makes a GLES2 renderer through it, which is what gets a wlroots
-                // desktop on screen here at all. Desktops that are not wlroots do not get
-                // these: the variables mean nothing to them.
-                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.Software &&
-                    plan.wlroots && plan.command != null
-                ) {
-                    if (dev.auroxion.distros.data.SafePrefs.bool(prefs, "wlr_debug", false)) {
-                        // One launch at a time, off by default: wlroots then prints its
-                        // swapchain, commit and present lines, which is the only way to
-                        // see what the compositor did with the frames.
-                        plan = plan.copy(env = plan.env + ("WLR_DEBUG" to "1"))
-                        Journal.record("WLR_DEBUG=1 for '$name'", 0, "the debug switch is on, so this launch's wlroots log is verbose")
-                    }
-                    if (plan.needsGles2) {
-                        plan = plan.copy(
-                            env = plan.env + ("WLR_RENDERER" to "gles2") + ("WLR_RENDERER_FORCE_SOFTWARE" to "1"),
-                        )
-                        Journal.record(
-                            "wlroots software renderer for '$name'",
-                            0,
-                            "this desktop refuses a non-GLES2 renderer, so WLR_RENDERER=gles2 and " +
-                                "WLR_RENDERER_FORCE_SOFTWARE=1 give it one on mesa's software device, with no DRM node",
-                        )
-                    } else {
-                        // Left alone on purpose: wlroots chooses pixman, the shm allocator
-                        // applies, and the wayland backend's shm swapchain works without a
-                        // DRM node and without linux-dmabuf. Forcing gles2 here would take
-                        // the udmabuf allocator and dead-end at the swapchain.
-                        Journal.record(
-                            "wlroots renderer for '$name'",
-                            0,
-                            "left to choose: it picks pixman, whose shm buffers need no DRM node and no linux-dmabuf",
-                        )
-                    }
-                }
+                plan = planEnvFor(name, plan, graphics, prefs, diagVirpipe)
 
                 var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")
 
@@ -730,7 +655,7 @@ class LaunchService : Service() {
                     }
                     Registry.launch(LaunchState(name, LaunchStage.Desktop, "Waiting for the container's init"))
                     notify(buildNotification(name, "Waiting for the container", showActions = false))
-                    val notReady = awaitDesktopReady(name, graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL)
+                    val notReady = awaitDesktopReady(name, virglPath)
                     if (notReady != null) return@launch failed(name, LaunchStage.Desktop, notReady)
                     if (plan.command == null) {
                         Journal.record(
@@ -825,6 +750,11 @@ class LaunchService : Service() {
                             return@launch failed(name, LaunchStage.Desktop, sessionProblem)
                         }
 
+                        // VirGL, from the desktop user's side: a connect to the
+                        // socket, as that user, before anything starts. The socket is
+                        // a unix socket, so this is a permission question, and the
+                        // answer decides whether virpipe can work at all.
+                        if (virglPath) desktopNote = virglConnectNote(name, plan.user, desktopNote)
                         Registry.launch(
                             LaunchState(name, LaunchStage.Desktop, "Starting ${plan.command} as ${plan.user}, from ${plan.foundBy}")
                         )
@@ -896,7 +826,7 @@ class LaunchService : Service() {
                 // container at /tmp/.virgl_test. If that is missing, virpipe has
                 // nothing to talk to and the desktop draws in software whatever the
                 // environment says, so the launch says which it is.
-                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                if (virglPath) {
                     val bridged = runCatching {
                         Shell.su(
                             "${Ds.BIN} --name='$name' run 'test -S ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET} && echo yes || echo no'",
@@ -1034,7 +964,7 @@ class LaunchService : Service() {
                     }
                 }
 
-                if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) journalRenderer(name)
+                if (virglPath) journalRenderer(name)
                 Registry.complete(name, LaunchStage.Show)
                 Registry.launch(
                     LaunchState(
@@ -1214,12 +1144,225 @@ class LaunchService : Service() {
         }
         return DesktopPick(plan, override = overrideCommand)
     }
+    /**
+     * The VirGL half of a launch, before anything touches the container: start the
+     * app's own server and journal whether it listens, and turn Droidspaces' own
+     * VirGL key on when this launch needs it. Returns the note for the launch card.
+     *
+     * The server has to be listening before Droidspaces starts the container: it
+     * looks for the socket at setup time. It ships with the app, so this does not
+     * depend on Termux at all. When it cannot come up, the launch draws in software
+     * instead of handing the compositor a virpipe that has nothing behind it: that
+     * is what killed the desktop before it could connect to zygone.
+     */
+    private suspend fun virglPrelude(
+        name: String,
+        graphics: dev.auroxion.distros.data.Graphics.Resolution,
+        host: dev.auroxion.distros.data.Graphics.Host,
+        virglPath: Boolean,
+        attachOnly: Boolean,
+        noteIn: String,
+    ): String {
+        var virglNote = noteIn
+        var serverState: dev.auroxion.distros.data.VirglServer.State? = null
+        if (!attachOnly && virglPath) {
+            val server = runCatching {
+                dev.auroxion.distros.data.VirglServer.ensureRunning(applicationContext)
+            }.getOrNull()
+            serverState = server
+            if (server?.phase != dev.auroxion.distros.data.VirglServer.Phase.Listening) {
+                Journal.record(
+                    "VirGL server for '$name' is not listening",
+                    1,
+                    (server?.line ?: "the start was not attempted") + " · " +
+                        server?.log?.take(400).orEmpty(),
+                )
+                virglNote = "The VirGL server is not listening, so this desktop draws on the CPU: " +
+                    (server?.line ?: "the start was not attempted")
+            } else {
+                Journal.record("VirGL server listening before the container start", 0, server.line)
+                virglNote = "The VirGL server is listening: " + server.line
+            }
+        }
+        if (!attachOnly && graphics.needsDroidspacesVirgl && virglPath) {
+            // Written before anything starts the container: Droidspaces reads the
+            // key at start.
+            val error = dev.auroxion.distros.data.Graphics.setVirgl(
+                name, true, requireStopped = false,
+            )
+            val line = if (error == null) {
+                "Droidspaces' VirGL was off for this container; the app turned it on and " +
+                    "the config reads back enable_virgl=true."
+            } else {
+                "Droidspaces' VirGL could not be turned on ($error), so this launch draws in software."
+            }
+            virglNote = (if (virglNote.isBlank()) "" else virglNote + " ") + line
+            if (error != null) {
+                Journal.record("VirGL needed for '$name' but not enabled", 1, error)
+            }
+        }
+        // The server goes where Droidspaces looks for it on every launch, not only
+        // when this launch resolved to VirGL: a stored Software choice must not
+        // leave Droidspaces unable to start VirGL at all, and the note has to show
+        // the path was really there before the start.
+        journalGraphics(name, graphics, host, serverState)
+        return virglNote
+    }
+
+    /**
+     * The environment decisions for one launch, in one place: the debug switch, the
+     * virpipe diagnostic, and the renderer a wlroots desktop needs in software mode.
+     * Kept out of the launch coroutine because that body is already at the compiler's
+     * limit, and because these three belong together.
+     */
+    private suspend fun planEnvFor(
+        name: String,
+        start: DesktopLauncher.Plan,
+        graphics: dev.auroxion.distros.data.Graphics.Resolution,
+        prefs: android.content.SharedPreferences,
+        diagVirpipe: Boolean,
+    ): DesktopLauncher.Plan {
+        var plan = start
+            // The diagnostic, when it is on: the software device stays (it is the
+            // only EGL device that comes up without a DRM node) and virpipe is
+            // forced on top of it. The desktop's own renderer line is what tells us
+            // whether mesa accepted that; nothing here assumes it did.
+            if (diagVirpipe && plan.wlroots && plan.command != null) {
+                plan = plan.copy(
+                    env = plan.env +
+                        ("GALLIUM_DRIVER" to "virpipe") +
+                        ("MESA_LOADER_DRIVER_OVERRIDE" to "virpipe") +
+                        ("WLR_RENDERER" to "gles2") +
+                        ("WLR_RENDERER_FORCE_SOFTWARE" to "1") +
+                        // Software mode sets this, and mesa's EGL reads it as "open
+                        // swrast": it would answer llvmpipe whatever driver was asked
+                        // for, and the run would prove nothing. Off for this launch,
+                        // so the driver override is the only thing steering mesa.
+                        ("LIBGL_ALWAYS_SOFTWARE" to "0"),
+                )
+                Journal.record(
+                    "virpipe on the software device for '$name'",
+                    0,
+                    "diagnostic launch: software EGL device with GALLIUM_DRIVER=virpipe and " +
+                        "MESA_LOADER_DRIVER_OVERRIDE=virpipe, over the socket in the container; " +
+                        "the desktop's own renderer line says whether mesa steered it",
+                )
+            }
+
+            // Software mode, and only for a wlroots renderer: wlroots 0.20 refuses
+            // a GLES2 renderer without a DRM fd ("no DRM FD available" in
+            // render/wlr_renderer.c), and this phone exposes Mali only as /dev/mali0,
+            // which is not a DRM device. WLR_RENDERER_FORCE_SOFTWARE is the one path
+            // that needs no DRM node: wlroots then picks mesa's software EGL device
+            // and makes a GLES2 renderer through it, which is what gets a wlroots
+            // desktop on screen here at all. Desktops that are not wlroots do not get
+            // these: the variables mean nothing to them.
+            if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.Software &&
+                plan.wlroots && plan.command != null
+            ) {
+                if (dev.auroxion.distros.data.SafePrefs.bool(prefs, "wlr_debug", false)) {
+                    // One launch at a time, off by default: wlroots then prints its
+                    // swapchain, commit and present lines, which is the only way to
+                    // see what the compositor did with the frames.
+                    plan = plan.copy(env = plan.env + ("WLR_DEBUG" to "1"))
+                    Journal.record("WLR_DEBUG=1 for '$name'", 0, "the debug switch is on, so this launch's wlroots log is verbose")
+                }
+                if (plan.needsGles2) {
+                    plan = plan.copy(
+                        env = plan.env + ("WLR_RENDERER" to "gles2") + ("WLR_RENDERER_FORCE_SOFTWARE" to "1"),
+                    )
+                    Journal.record(
+                        "wlroots software renderer for '$name'",
+                        0,
+                        "this desktop refuses a non-GLES2 renderer, so WLR_RENDERER=gles2 and " +
+                            "WLR_RENDERER_FORCE_SOFTWARE=1 give it one on mesa's software device, with no DRM node",
+                    )
+                } else {
+                    // Left alone on purpose: wlroots chooses pixman, the shm allocator
+                    // applies, and the wayland backend's shm swapchain works without a
+                    // DRM node and without linux-dmabuf. Forcing gles2 here would take
+                    // the udmabuf allocator and dead-end at the swapchain.
+                    Journal.record(
+                        "wlroots renderer for '$name'",
+                        0,
+                        "left to choose: it picks pixman, whose shm buffers need no DRM node and no linux-dmabuf",
+                    )
+                }
+            }
+        return plan
+    }
 
     /**
      * Which renderer actually came up, from the desktop's own log. This is the one
      * fact that decides whether virpipe rode wlroots' software EGL device (GPU over
      * the socket, no DRM node) or mesa fell back to llvmpipe (CPU).
      */
+    /**
+     * Whether the desktop's own user can connect to the VirGL socket, asked by
+     * connecting as that user rather than by reading the socket's mode. Connecting to
+     * a unix socket needs write permission on the socket file itself, which a
+     * directory at 0777 does not give; a client that cannot connect fails much later,
+     * inside mesa, with an error that never names the permission.
+     */
+    private suspend fun virglConnectNote(name: String, user: String, noteIn: String): String {
+        val note = runCatching { virglConnectAs(name, user) }.getOrNull().orEmpty()
+        if (note.isBlank()) return noteIn
+        return (if (noteIn.isBlank()) "" else noteIn + " ") + note
+    }
+
+    private suspend fun virglConnectAs(name: String, user: String): String {
+        val guest = dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET
+        val shared = dev.auroxion.distros.data.VirglServer.SHARED_HOST_DIR
+        val staged = runCatching {
+            val f = java.io.File(cacheDir, "distros-connect")
+            assets.open("distros-connect").use { input -> f.outputStream().use { input.copyTo(it) } }
+            f.setReadable(true, false)
+            f.setExecutable(true, false)
+            f.absolutePath
+        }.getOrNull()
+        if (staged == null) {
+            Journal.record(
+                "virgl connect as '$user' for '$name'",
+                1,
+                "the connect helper could not be written, so nothing was asked",
+            )
+            return "The connect test did not run: its helper could not be written."
+        }
+        // Beside the socket the app already binds into the container, so nothing has
+        // to be pushed through a command line.
+        Shell.su("cp '$staged' '$shared/distros-connect' && chmod 0755 '$shared/distros-connect'", 15_000)
+        val run = if (user.isBlank() || user == "root") "/tmp/.distros-connect $guest"
+        else "su $user -s /bin/sh -c \"/tmp/.distros-connect $guest\""
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'cp $shared/distros-connect /tmp/.distros-connect 2>/dev/null; " +
+                "chmod 700 /tmp/.distros-connect 2>/dev/null; $run 2>&1; " +
+                "echo __MODE__\$(ls -l $guest 2>&1 | head -n 1)'",
+            25_000,
+        ).output
+        val answer = out.lines().firstOrNull {
+            it.startsWith("connect ok") || it.startsWith("connect refused")
+        }?.trim().orEmpty()
+        val mode = out.lines().firstOrNull { it.startsWith("__MODE__") }
+            ?.removePrefix("__MODE__")?.trim().orEmpty()
+        if (answer.isEmpty()) {
+            Journal.record(
+                "virgl connect as '$user' for '$name'",
+                1,
+                "the test printed no answer · " + out.take(400),
+            )
+            return "The connect test as $user printed no answer."
+        }
+        val ok = answer.startsWith("connect ok")
+        Journal.record(
+            "virgl connect as '$user' for '$name'",
+            if (ok) 0 else 1,
+            answer + (if (mode.isBlank()) "" else " · $guest is $mode") +
+                (if (ok) "" else " · the desktop's own client fails here, before any protocol talk"),
+        )
+        return if (ok) "The socket answered a connect as $user."
+        else "The socket refused a connect as $user ($answer), so this desktop cannot reach the VirGL server."
+    }
+
     private suspend fun journalRenderer(name: String) {
         val log = runCatching { DesktopLauncher.logTail(name, 60) }.getOrDefault("")
         if (log.isBlank()) return
