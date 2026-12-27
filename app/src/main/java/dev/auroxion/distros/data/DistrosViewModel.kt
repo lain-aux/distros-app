@@ -951,7 +951,57 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopContainer(name: String) {
         viewModelScope.launch {
-            Ds.stop(name)
+            // The order is the owner's: the desktop first, then zygone, then the
+            // container. Stopping the container first leaves a compositor holding a
+            // socket nobody reads and zygone still holding the screen, which is the
+            // stale state that has cost this session more than once.
+            val others = _containers.value.count { it.running && it.name != name }
+            val desktop = runCatching { DesktopLauncher.stopExisting(name) }.getOrDefault("")
+            Journal.record(
+                "stop '$name': the desktop",
+                0,
+                when {
+                    desktop.contains("killed") -> "its process was stopped: $desktop"
+                    desktop.contains("none") -> "no desktop process was running in '$name'"
+                    desktop.isBlank() -> "its pid could not be read, so nothing was killed"
+                    else -> desktop.take(300)
+                },
+            )
+            // zygone is one daemon with one screen. If another container is still
+            // running it belongs to that one, and stopping it here would take that
+            // one's screen away.
+            val zy = runCatching { Zy.status() }.getOrNull()
+            when {
+                others > 0 -> Journal.record(
+                    "stop '$name': zygone left running",
+                    0,
+                    "$others other container(s) are running and zygone holds the screen they share, so it was not stopped",
+                )
+                zy != null && !zy.daemonRunning -> Journal.record(
+                    "stop '$name': zygone was already not running",
+                    0,
+                    zy.text.take(300),
+                )
+                else -> {
+                    val r = runCatching { Zy.stop() }.getOrNull()
+                    val said = r?.output?.trim().orEmpty()
+                    Journal.record(
+                        "stop '$name': zygone",
+                        if (r?.ok == true) 0 else 1,
+                        when {
+                            r == null -> "zygone stop could not be run"
+                            said.isBlank() -> "zygone stop answered with nothing (exit ${r.code})"
+                            else -> said.take(300)
+                        },
+                    )
+                }
+            }
+            val stopped = Ds.stop(name)
+            Journal.record(
+                "stop '$name': the container",
+                if (stopped.ok) 0 else 1,
+                stopped.output.trim().take(300).ifBlank { "droidspaces said nothing (exit ${stopped.code})" },
+            )
             refresh()
             // Nothing runs now, so the server has nothing to serve. It is the app's
             // own process; a Termux one is left alone by VirglServer.stop.
