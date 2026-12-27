@@ -1072,7 +1072,7 @@ class LaunchService : Service() {
                         (if (ownershipNote.isBlank()) "" else "\n$ownershipNote") +
                         "\n$sandboxNote" +
                         (if (desktopLog.isBlank()) "" else "\nIts own log:\n$desktopLog") +
-                        (if (plan.wlroots) "\n" + WlrootsLib.evidence(name, plan.command) + "\n" + WlrootsLib.shmReport(name) else "")
+                        (if (plan.wlroots) "\n" + WlrootsLib.evidence(name, plan.command) else "")
                 }
             }
         }
@@ -1416,7 +1416,12 @@ class LaunchService : Service() {
                         // empty field in LD_LIBRARY_PATH means the current directory.
                         ("LD_LIBRARY_PATH" to
                             WlrootsLib.DIR + "\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}") +
-                        ("WLR_RENDERER_SHM" to "1"),
+                        ("WLR_RENDERER_SHM" to "1") +
+                        // One line per session from the renderer itself: the first, middle
+                        // and last pixel of the first frame it copies, with the buffer's
+                        // format and stride. That is what says whether the frame is in
+                        // the buffer at all.
+                        ("WLR_RENDERER_SHM_DEBUG" to "1"),
                 )
                 Journal.record(
                     "wlroots shared-memory output for '$name'",

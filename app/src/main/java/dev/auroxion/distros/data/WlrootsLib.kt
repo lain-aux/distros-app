@@ -35,8 +35,8 @@ object WlrootsLib {
     /** The copy in this app's assets. */
     const val ASSET = "wlroots/libwlroots-0.20.so"
 
-    /** The one build this app ships: release v0.20.3-distros-4, aarch64 glibc. */
-    const val SHA256 = "8e39fd3e9bd72f7cdec7fa75a5a0312398b0250110c3db9c13427cfe4584a3f4"
+    /** The one build this app ships: release v0.20.3-distros-5, aarch64 glibc. */
+    const val SHA256 = "38f8bcf37bb0f61c084327d6937578a7c2c7d544988df8d0402da81a1c750c98"
 
     /** Suffix of the copy kept of the container's own library, before it is replaced. */
     const val BACKUP_SUFFIX = ".distros-orig"
@@ -201,67 +201,6 @@ object WlrootsLib {
         )
         runCatching { local.delete() }
         return "no shared directory is mounted in the container, so the library could not be handed over"
-    }
-
-    /**
-     * What the shared-memory buffers in the container actually hold.
-     *
-     * The question after a black screen is whether the frame reached the pool: zeros
-     * there mean the readback wrote nothing, real bytes mean the frame exists and the
-     * parent is not presenting it. Nobody should have to type that while a desktop
-     * holds the screen, so the app asks the container itself, read-only and bounded:
-     * the files and their sizes, the first 64 bytes of the largest, and how many of
-     * its first 64 KB are non-zero. busybox tools only.
-     */
-    suspend fun shmReport(name: String): String {
-        val script = """
-#!/bin/sh
-ls -l /dev/shm 2>/dev/null | tail -n +2 | awk '{print ${'$'}5, ${'$'}9}' | sort -rn | head -n 6 > /tmp/.distros-shm-list
-echo "__LIST__"
-cat /tmp/.distros-shm-list
-biggest=${'$'}(head -n 1 /tmp/.distros-shm-list | awk '{print ${'$'}2}')
-if [ -z "${'$'}biggest" ]; then echo "__EMPTY__ no files in /dev/shm"; exit 0; fi
-echo "__BIGGEST__ ${'$'}biggest"
-echo "__HEAD__"
-od -An -tx1 -N64 "/dev/shm/${'$'}biggest" 2>/dev/null | tr -s ' ' | head -n 4
-echo "__COUNT__"
-dd if="/dev/shm/${'$'}biggest" bs=4096 count=16 2>/dev/null | od -An -v -tu1 | tr -s ' ' '\n' | grep -c '[1-9]' | sed 's/^/nonzero=/'
-echo "__TOTAL__"
-dd if="/dev/shm/${'$'}biggest" bs=4096 count=16 2>/dev/null | wc -c | sed 's/^/bytes=/'
-"""
-        val out = Shell.su(
-            "${Ds.BIN} --name='$name' run sh -c 'echo ${base64(script)} | base64 -d > /tmp/.distros-shm.sh && " +
-                "chmod 755 /tmp/.distros-shm.sh && sh /tmp/.distros-shm.sh'",
-            60_000,
-        ).output
-        val list = out.lines().dropWhile { !it.contains("__LIST__") }.drop(1)
-            .takeWhile { !it.contains("__BIGGEST__") && !it.contains("__EMPTY__") }
-            .map { it.trim() }.filter { it.isNotEmpty() }
-        val biggest = out.lines().firstOrNull { it.contains("__BIGGEST__") }
-            ?.substringAfter("__BIGGEST__")?.trim().orEmpty()
-        val head = out.lines().dropWhile { !it.contains("__HEAD__") }.drop(1)
-            .takeWhile { !it.contains("__COUNT__") }.map { it.trim() }.filter { it.isNotEmpty() }
-            .joinToString(" ")
-        val nonzero = out.lines().firstOrNull { it.contains("nonzero=") }
-            ?.substringAfter("nonzero=")?.trim().orEmpty()
-        val total = out.lines().firstOrNull { it.contains("bytes=") }
-            ?.substringAfter("bytes=")?.trim().orEmpty()
-
-        val line = when {
-            out.contains("__EMPTY__") -> "shm: /dev/shm is empty in the container, so no shared-memory frame is there"
-            biggest.isBlank() -> "shm: /dev/shm could not be read (${out.trim().take(120)})"
-            else -> "shm: ${list.joinToString(", ")} · largest $biggest, first bytes [$head], " +
-                (if (nonzero == "0") "all zeros in its first ${total} bytes" else "$nonzero non-zero bytes of ${total} in its first 64 KB")
-        }
-        Journal.record("shm contents for '$name'", 0, line)
-
-        // The parent's own log is the only cheap place that says whether it took the
-        // buffer: zygone is the server this compositor draws into.
-        val zyLine = runCatching {
-            Shell.su("tail -n 40 ${Zy.LOG} 2>/dev/null | grep -i -E 'buffer|frame|showing|release' | tail -n 4", 20_000).output.trim()
-        }.getOrDefault("")
-        if (zyLine.isNotBlank()) Journal.record("parent log for '$name'", 0, zyLine.take(400))
-        return line
     }
 
     private fun firstHash(text: String): String =
