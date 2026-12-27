@@ -418,8 +418,7 @@ fun SettingsScreen(env: NavEnv) {
                     "for Android. Source: github.com/lain-aux/virglrenderer, tag v1.3.0-distros " +
                     "(upstream: gitlab.freedesktop.org/virgl/virglrenderer). " +
                     "The change: no distribution prefix in the binary and no ANGLE branch to one, so EGL " +
-                    "and GLES come from Android's own libraries. Server sha256 " +
-                    "282ea2b79c8bc534136d3ec29f40f2d981d8c1d7eece611d646dcccb28bc5551.",
+                    "and GLES come from Android's own libraries. Server sha256 282ea2b79c8bc534136d3ec29f40f2d981d8c1d7eece611d646dcccb28bc5551.",
             )
 
             Text(

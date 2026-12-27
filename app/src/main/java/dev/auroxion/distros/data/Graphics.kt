@@ -112,7 +112,12 @@ object Graphics {
 
     /** Droidspaces' own paths, from src/include/android/android.h. */
     const val VIRGL_BIN = "/data/data/com.termux/files/usr/bin/virgl_test_server_android"
-    const val VIRGL_HOST_SOCKET = "/data/data/com.termux/files/usr/tmp/.virgl_test"
+    /**
+     * Where the app's own VirGL server listens. It used to be Termux's path, which
+     * made every note about "nothing listening" name a directory this app does not
+     * use and the phone may not have.
+     */
+    val VIRGL_HOST_SOCKET: String = VirglServer.SOCKET
     const val VIRGL_GUEST_SOCKET = "/tmp/.virgl_test"
 
     fun of(value: String?): Mode = Mode.entries.firstOrNull { it.id == value } ?: Mode.Auto
