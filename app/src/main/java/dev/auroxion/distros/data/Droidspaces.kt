@@ -382,7 +382,7 @@ object Ds {
         ).output
         val names = listOf(
             "phoc", "phosh", "gnome-shell", "startplasma", "plasmashell", "xfce4-session",
-            "sway", "labwc", "cage", "weston", "Xwayland", "dbus-run-session",
+            "sway", "labwc", "cage", "weston", "Xwayland", "dbus-run-session", "ztmetro",
         )
         return out.lines().any { line -> names.any { n -> line.contains(n, ignoreCase = true) } }
     }
@@ -427,13 +427,17 @@ object Ds {
         show?.running.orEmpty().forEach { c ->
             val answer = Shell.su("$BIN --name='${c.name}' run '$GUEST_PROBE'", 30_000).output
             val socket = answer.contains("socket=yes")
-            // Connected means the socket is held open by a process in there. A
-            // session process on its own is not a guest: a compositor that never
-            // connected is exactly the case that made the button promise a desktop
-            // zygone did not have.
-            val connected = socket && answer.contains("holder=yes")
+            val held = answer.contains("holder=yes")
+            val session = answer.contains("session=yes")
+            // Connected means the socket is there and something in the container is
+            // using it: either a process holds it open, or a session process is up.
+            // The holder check on its own is not dependable in every network
+            // namespace (see desktopProcessRunning), and a desktop the process list
+            // cannot name is a desktop the probe keeps getting wrong, so the second
+            // signal is what answers when the first one cannot see.
+            val connected = socket && (held || session)
             guests[c.name] = if (zygoneRunning) connected else false
-            sessions[c.name] = answer.contains("session=yes")
+            sessions[c.name] = session
         }
         return Live(show, zygoneRunning, guests, sessions)
     }
@@ -450,7 +454,7 @@ object Ds {
     private val GUEST_PROBE = "s=\$(test -S /run/zygone/wayland-0 && echo yes || echo no); " +
         "i=\$(grep \" /run/zygone/wayland-0\" /proc/net/unix 2>/dev/null | head -n 1 | awk \"{print \\$7}\"); " +
         "h=no; if [ -n \"\$i\" ] && ls -l /proc/[0-9]*/fd/* 2>/dev/null | grep -q \"socket:[\$i]\"; then h=yes; fi; " +
-        "p=no; if (ps -A -o args 2>/dev/null || ps -ef 2>/dev/null) | grep -Eq \"phoc|phosh|gnome-shell|startplasma|plasmashell|xfce4-session|sway|labwc|cage|weston|Xwayland\"; then p=yes; fi; " +
+        "p=no; if (ps -A -o args 2>/dev/null || ps -ef 2>/dev/null) | grep -Eq \"phoc|phosh|gnome-shell|startplasma|plasmashell|xfce4-session|sway|labwc|cage|weston|Xwayland|ztmetro\"; then p=yes; fi; " +
         "echo \"socket=\$s holder=\$h session=\$p\""
 
     /**
@@ -461,8 +465,10 @@ object Ds {
         if (!daemonRunning) return false
         val answer = Shell.su("$BIN --name='$name' run '$GUEST_PROBE'", 30_000).output
         if (answer.isBlank()) return null
-        // Held open, not merely running: see live().
-        return answer.contains("socket=yes") && answer.contains("holder=yes")
+        // The socket is there and something is using it: held open, or a session
+        // process that is up. See live().
+        return answer.contains("socket=yes") &&
+            (answer.contains("holder=yes") || answer.contains("session=yes"))
     }
 
     /** Whether a desktop process is up in there, connected to zygone or not. */

@@ -119,10 +119,13 @@ class LaunchService : Service() {
                     // is not running at all is the only case that needs a launch.
                     val status = Zy.status()
                     // One rule for show-versus-launch, shared with the screens: a
-                    // live guest means show, and nothing else does.
-                    val liveGuest = status.daemonRunning &&
-                        runCatching { Ds.guestLive(name, true) }.getOrDefault(false) == true
-                    if (status.daemonRunning && liveGuest) {
+                    // container that runs is a way back to its desktop, and only a
+                    // container that is not running is a launch. zygone's own answer
+                    // decides whether there is a desktop to bring back; nothing on
+                    // this path starts one, because a relaunch would replace the
+                    // desktop he is already in.
+                    val containerRunning = runCatching { Ds.isRunning(name) }.getOrDefault(false)
+                    if (status.daemonRunning && containerRunning) {
                         val answers = Zy.showAnswers()
                         val before = runCatching { Zy.logTailLines(6) }.getOrDefault(emptyList())
                         val r = Zy.showDesktop()

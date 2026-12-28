@@ -122,9 +122,9 @@ fun main() {
     )
     check(
         "button 2",
-        d(running = true, guest = false, known = true).kind == PrimaryAction.Kind.LaunchDesktop &&
-            !PrimaryAction.showsDesktop(d(running = true, guest = false, known = true).kind),
-        "running with no guest: Launch a desktop, and that action launches",
+        d(running = true, guest = false, known = true).kind == PrimaryAction.Kind.ReturnToDesktop &&
+            PrimaryAction.showsDesktop(d(running = true, guest = false, known = true).kind),
+        "running with no guest: still Return to desktop, and that action only shows",
     )
     check(
         "button 3",
@@ -148,6 +148,15 @@ fun main() {
             k == PrimaryAction.Kind.ReturnToDesktop && !PrimaryAction.showsDesktop(k)
         },
         "the show label can never carry the launch action",
+    )
+    check(
+        "button 7",
+        listOf(true, false).all { running ->
+            listOf(true, false).none { guest ->
+                d(running = running, guest = guest, known = true).kind == PrimaryAction.Kind.LaunchDesktop
+            }
+        },
+        "no answered probe ever offers a launch from the primary button",
     )
 
     // A stored look, in every shape a build of this app has written it.
