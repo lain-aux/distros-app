@@ -1405,6 +1405,35 @@ class LaunchService : Service() {
                 }
             }
 
+            // VirGL mode, for the same reason and only for the same desktop: wlroots
+            // 0.20 will not build a GLES2 renderer without a DRM fd, and this phone has
+            // no render node, so WLR_RENDERER_FORCE_SOFTWARE is what lets the renderer
+            // exist at all (render/wlr_renderer.c: open_preferred_drm_fd answers a -1
+            // fd) and mesa's software EGL device is then the one that comes up. This
+            // mode's own env already steers that device to virpipe through
+            // GALLIUM_DRIVER and MESA_LOADER_DRIVER_OVERRIDE; LIBGL_ALWAYS_SOFTWARE=0
+            // is set so mesa cannot answer llvmpipe over the driver override. A wlroots
+            // desktop that accepts pixman (phosh, sway, labwc, cage) gets none of this,
+            // and neither does any desktop that is not wlroots.
+            if (graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL &&
+                plan.wlroots && plan.command != null && plan.needsGles2
+            ) {
+                plan = plan.copy(
+                    env = plan.env +
+                        ("WLR_RENDERER" to "gles2") +
+                        ("WLR_RENDERER_FORCE_SOFTWARE" to "1") +
+                        ("LIBGL_ALWAYS_SOFTWARE" to "0"),
+                )
+                Journal.record(
+                    "wlroots software renderer for '$name'",
+                    0,
+                    "this desktop refuses a non-GLES2 renderer and VirGL is the mode, so WLR_RENDERER=gles2 " +
+                        "and WLR_RENDERER_FORCE_SOFTWARE=1 give it one on mesa's software device with no DRM node, " +
+                        "while GALLIUM_DRIVER=virpipe keeps that device on the socket and LIBGL_ALWAYS_SOFTWARE=0 " +
+                        "stops mesa answering llvmpipe instead",
+                )
+            }
+
             // A wlroots desktop on this phone draws through a driver that cannot hand
             // out dma-bufs: with virpipe there is no native handle, and the software
             // EGL device has no import path either. Either way the GLES2 renderer is
