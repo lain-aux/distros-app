@@ -500,8 +500,37 @@ object Ds {
     private val GUEST_PROBE = "s=\$(test -S /run/zygone/wayland-0 && echo yes || echo no); " +
         "i=\$(grep \" /run/zygone/wayland-0\" /proc/net/unix 2>/dev/null | head -n 1 | awk \"{print \\$7}\"); " +
         "h=no; if [ -n \"\$i\" ] && ls -l /proc/[0-9]*/fd/* 2>/dev/null | grep -q \"socket:[\$i]\"; then h=yes; fi; " +
-        "p=no; if (ps -A -o args 2>/dev/null || ps -ef 2>/dev/null) | grep -Eq \"phoc|phosh|gnome-shell|startplasma|plasmashell|xfce4-session|sway|labwc|cage|weston|Xwayland|ztmetro\"; then p=yes; fi; " +
+        "p=no; if (ps -A -o comm= 2>/dev/null || ps -ef 2>/dev/null) | grep -Eq \"^(phoc|phosh|gnome-shell|startplasma|plasmashell|xfce4-session|sway|labwc|cage|weston|Xwayland|ztmetro)\"; then p=yes; fi; " +
         "echo \"socket=\$s holder=\$h session=\$p\""
+
+    /**
+     * Whether systemd is the init in this container.
+     *
+     * A unit file in an image says nothing on its own: it can be shipped without
+     * being enabled, and an image whose init is not systemd cannot start it at all.
+     * Asked, not assumed, before anything waits on a unit.
+     */
+    suspend fun systemdIsInit(name: String): Boolean =
+        Shell.su("$BIN --name='$name' run 'test -d /run/systemd/system && echo yes || echo no'", 20_000)
+            .output.contains("yes")
+
+    suspend fun unitEnabled(name: String, unit: String): Boolean =
+        Shell.su("$BIN --name='$name' run 'systemctl is-enabled $unit 2>/dev/null'", 20_000)
+            .output.contains("enabled")
+
+    suspend fun unitActive(name: String, unit: String): Boolean =
+        Shell.su("$BIN --name='$name' run 'systemctl is-active $unit 2>/dev/null'", 20_000)
+            .output.trim().contains("active")
+
+    /**
+     * Starts the container's own desktop unit, and enables it when it was shipped
+     * disabled. `enable --now` is the one call that covers both.
+     */
+    suspend fun startUnit(name: String, unit: String, enable: Boolean): ShellResult =
+        Shell.su(
+            "$BIN --name='$name' run 'systemctl ${if (enable) "enable --now" else "start"} $unit 2>&1'",
+            90_000,
+        )
 
     /**
      * The guest flag for one container, from the same script live() runs, so the

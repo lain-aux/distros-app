@@ -704,16 +704,20 @@ class LaunchService : Service() {
                     // only ever the second opinion.
                     // zygone's own statement first: a "showing the guest" line that
                     // appeared after this launch began is the answer.
-                    if (runCatching { Zy.shownCount() }.getOrDefault(0) > baseline) {
+                    // The fact first: a process inside the container holding
+                    // zygone's socket open. That is what a connected desktop is, and
+                    // it does not depend on zygone's log wording or on a unit having
+                    // been started. The same probe the screens use, so the launch
+                    // cannot call a desktop connected that the distro screen calls
+                    // absent.
+                    if (runCatching { Ds.guestLive(name, true) }.getOrDefault(false) == true) {
                         shown = true
                         DesktopSupport.markPresent(name)
                         break
                     }
-                    // Second signal, in case the daemon was already running: the
-                    // socket held open by a process inside the container.
-                    // The same probe the screens use, so the launch cannot call a
-                    // desktop connected that the distro screen calls absent.
-                    if (runCatching { Ds.guestLive(name, true) }.getOrDefault(false) == true) {
+                    // Second opinion: a "showing the guest" line that appeared after
+                    // this launch began, in case the daemon was already running.
+                    if (runCatching { Zy.shownCount() }.getOrDefault(0) > baseline) {
                         shown = true
                         DesktopSupport.markPresent(name)
                         break
@@ -873,8 +877,20 @@ class LaunchService : Service() {
         // what he types in the distro's terminal. Then a zygone unit, if the
         // image ships one. Then a desktop this app knows how to start with the
         // environment zygone's own units set.
-        val units = runCatching { DesktopLauncher.units(name) }.getOrDefault(emptyList())
-        val pick = resolveDesktop(name, prefs, desktopOverride, units)
+        // A unit file in the image is not a desktop that starts. An image can ship
+        // one without enabling it, and an image whose init is not systemd cannot
+        // start it at all. What was measured on a real phone: the unit present,
+        // nothing enabled, nothing running, and a launch waiting on a socket that
+        // nothing would ever connect to.
+        var units = runCatching { DesktopLauncher.units(name) }.getOrDefault(emptyList())
+        var unitNote = ""
+        if (units.isNotEmpty() && !runCatching { Ds.systemdIsInit(name) }.getOrDefault(false)) {
+            unitNote = "${units.first().substringAfterLast('/')} is in the image, but systemd is not this container's " +
+                "init, so that unit cannot start; the app starts the session itself instead."
+            Journal.record("desktop units in '$name'", 1, unitNote)
+            units = emptyList()
+        }
+        var pick = resolveDesktop(name, prefs, desktopOverride, units)
         if (pick.ask) return DesktopOutcome("", stop = true)
         var plan = pick.plan
         // A command set on the distro's screen is used exactly as written, so
@@ -898,12 +914,42 @@ class LaunchService : Service() {
 
         plan = planEnvFor(name, plan, graphics, prefs, diagVirpipe, virglPath)
 
-        var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote).filter { it.isNotBlank() }.joinToString(" ")
+        var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote, unitNote)
+            .filter { it.isNotBlank() }.joinToString(" ")
 
-        if (plan.command == null && units.isNotEmpty()) {
+        // The container's own unit, asked what it is doing rather than assumed from
+        // its presence: enabled, active, or neither. Started when it is not running,
+        // and when it will not run the app falls back to the session it knows how
+        // to start rather than waiting on a socket nothing will connect.
+        var useUnit = plan.command == null && units.isNotEmpty()
+        if (useUnit) {
+            val unit = units.first().substringAfterLast('/')
+            val enabled = runCatching { Ds.unitEnabled(name, unit) }.getOrDefault(false)
+            val active = runCatching { Ds.unitActive(name, unit) }.getOrDefault(false)
+            if (!active) runCatching { Ds.startUnit(name, unit, enable = !enabled) }
+            val nowActive = if (active) true else runCatching { Ds.unitActive(name, unit) }.getOrDefault(false)
             Registry.launch(
-                LaunchState(name, LaunchStage.Desktop, "The container starts its own desktop: ${units.first().substringAfterLast('/')}")
+                LaunchState(
+                    name, LaunchStage.Desktop,
+                    when {
+                        active -> "The container's own desktop is running: $unit"
+                        nowActive -> "Started the container's own desktop: $unit"
+                        else -> "The container's desktop unit would not start: $unit"
+                    },
+                )
             )
+            Journal.record("container desktop unit '$unit' in '$name'", if (nowActive) 0 else 1, "enabled=$enabled active=$active now=$nowActive")
+            if (!nowActive) {
+                useUnit = false
+                desktopNote = (desktopNote + " " + "The image's own unit $unit is there but would not run (enabled=$enabled, active=$active), " +
+                    "so the app started the session itself instead.").trim()
+                plan = resolveDesktop(name, prefs, desktopOverride, emptyList()).plan
+            }
+        }
+        if (useUnit) {
+            // Nothing more to do here: the container's unit owns the session, and
+            // the wait below looks for the socket being held, which is what the
+            // unit produces when it works.
         } else {
             // A desktop from an earlier session holds the socket this launch
             // just replaced. It can never connect, so it is ended here rather
