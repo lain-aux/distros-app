@@ -1,5 +1,6 @@
 package dev.auroxion.distros.service
 
+import dev.auroxion.distros.data.KdeRecipe
 import dev.auroxion.distros.data.FailurePanel
 
 import android.app.Notification
@@ -199,6 +200,14 @@ class LaunchService : Service() {
                 // Never twice at once for one container.
                 if (Registry.deskInstallRunning(name)) return START_NOT_STICKY
                 installJob = scope.launch { installDesktop(name) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_INSTALL_KDE -> {
+                val name = intent.getStringExtra(EXTRA_NAME).orEmpty()
+                if (name.isBlank()) return START_NOT_STICKY
+                if (Registry.deskInstallRunning(name)) return START_NOT_STICKY
+                installJob = scope.launch { installKde(name) }
                 return START_NOT_STICKY
             }
 
@@ -1768,6 +1777,77 @@ class LaunchService : Service() {
     }
 
     /**
+     * Plasma Mobile, in the order that survives failure: packages first, then
+     * KDE's own files, and the screen last.
+     *
+     * Every step is the container's own answer: its package manager says what is
+     * installed and what its repository carries, and a name it does not package is
+     * named here rather than failing the run. Nothing is assumed from a distro name
+     * or a version.
+     */
+    private suspend fun installKde(name: String) {
+        val started = System.currentTimeMillis()
+        fun state(stage: String, command: String = "", family: String = "", detail: String = "", running: Boolean = true, failure: String? = null, finished: Boolean = false) =
+            Registry.DeskInstall(
+                name = name, stage = stage, command = command, family = family, detail = detail,
+                running = running, finished = finished, failure = failure,
+                elapsedSec = ((System.currentTimeMillis() - started) / 1000).toInt(),
+            )
+        try {
+            Registry.deskInstall(state("Reading the container's own /etc/os-release"))
+            notify(buildNotification(name, "Setting up Plasma Mobile", showActions = false))
+            val ticker = scope.launch {
+                while (true) {
+                    delay(1_000)
+                    val now = Registry.deskInstalls.value[name] ?: return@launch
+                    if (!now.running) return@launch
+                    Registry.deskInstall(now.copy(elapsedSec = ((System.currentTimeMillis() - started) / 1000).toInt()))
+                }
+            }
+            val report = KdeRecipe.setUp(name)
+            ticker.cancel()
+
+            if (!report.ok) {
+                Registry.deskInstall(
+                    state(
+                        "Plasma Mobile could not be set up",
+                        family = report.family,
+                        detail = report.log.joinToString("\n"),
+                        running = false, finished = true,
+                        failure = KdeRecipe.describe(report),
+                    )
+                )
+                notify(buildNotification(name, "Plasma Mobile setup did not finish", showActions = true))
+                return
+            }
+
+            // The screen, last: the install above is already good, and this step is
+            // the only one that can cost Android's UI for a moment.
+            Registry.deskInstall(state("Putting the container on the screen", family = report.family, detail = report.log.joinToString("\n")))
+            val screen = KdeRecipe.arrangeScreen(name)
+            Registry.deskInstall(
+                state(
+                    if (screen.socket) "Plasma Mobile is set up" else "Plasma Mobile is set up, the screen is not arranged",
+                    family = report.family,
+                    detail = (report.log + screen.note).joinToString("\n"),
+                    running = false, finished = true,
+                    failure = if (screen.socket) null else screen.note,
+                )
+            )
+            Journal.record("Plasma Mobile setup in '$name'", 0, report.log.joinToString("; "))
+            notify(buildNotification(name, "Plasma Mobile is ready in $name", showActions = true))
+        } catch (t: Throwable) {
+            Registry.deskInstall(
+                state(
+                    "Plasma Mobile setup stopped",
+                    running = false, finished = true,
+                    failure = "The setup stopped: ${Reasons.describe(t)}",
+                )
+            )
+        }
+    }
+
+    /**
      * Installing a graphical environment, as its own path.
      *
      * Every step that can refuse does, before anything is changed: an unknown
@@ -1950,6 +2030,7 @@ class LaunchService : Service() {
         const val ACTION_OPEN = "dev.auroxion.distros.OPEN"
         const val ACTION_SHOW = "dev.auroxion.distros.SHOW_DESKTOP"
         const val ACTION_INSTALL_DESKTOP = "dev.auroxion.distros.INSTALL_DESKTOP"
+        const val ACTION_INSTALL_KDE = "dev.auroxion.distros.INSTALL_KDE"
         const val ACTION_CANCEL_INSTALL = "dev.auroxion.distros.CANCEL_INSTALL"
         const val ACTION_STOP_CONTAINER = "dev.auroxion.distros.STOP_CONTAINER"
         const val EXTRA_NAME = "name"
@@ -1982,6 +2063,15 @@ class LaunchService : Service() {
             context.startService(
                 Intent(context, LaunchService::class.java)
                     .setAction(ACTION_INSTALL_DESKTOP)
+                    .putExtra(EXTRA_NAME, name)
+            )
+        }
+
+        /** Setting the container up for Plasma Mobile: packages, then KDE's own files. */
+        fun installKde(context: Context, name: String) {
+            context.startService(
+                Intent(context, LaunchService::class.java)
+                    .setAction(ACTION_INSTALL_KDE)
                     .putExtra(EXTRA_NAME, name)
             )
         }

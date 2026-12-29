@@ -755,6 +755,11 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
         dev.auroxion.distros.service.LaunchService.installDesktop(getApplication(), name)
     }
 
+    /** Plasma Mobile: packages, then KDE's own files, in that order. */
+    fun installKde(name: String) {
+        dev.auroxion.distros.service.LaunchService.installKde(getApplication(), name)
+    }
+
     /** Pin a distro's shortcut, through the launcher's own confirm dialog. */
     fun pinShortcut(
         name: String,

@@ -179,6 +179,52 @@ object Ds {
     suspend fun startWithBind(name: String): ShellResult =
         Shell.su("$BIN --name='$name' --bind='${Zy.GUEST}:/run/zygone' start", 120_000)
 
+    /**
+     * How this build of Droidspaces gives a container zygone's screen.
+     *
+     * Read from the installed binary, never from a version number: a build can
+     * carry the flag in its help text, or the key in a container's settings, or
+     * neither. What was measured on a phone (v7.5.0) is that neither is there and
+     * a hand-written `--bind=/data/local/zygone/guest:/run/zygone` does not take,
+     * so the bind is not the route this app should take at all.
+     */
+    enum class ZygoneDisplay { CLI_FLAG, CONFIG_KEY, NONE }
+
+    suspend fun zygoneDisplaySupport(name: String): ZygoneDisplay {
+        val help = Shell.su("$BIN --help 2>&1", 20_000).output
+        if (Regex("--zygone\\b").containsMatchIn(help)) return ZygoneDisplay.CLI_FLAG
+        if (hasConfigKey(name, "enable_zygone")) return ZygoneDisplay.CONFIG_KEY
+        return ZygoneDisplay.NONE
+    }
+
+    /** Whether the container's own settings carry this key at all. */
+    suspend fun hasConfigKey(name: String, key: String): Boolean =
+        Shell.su("grep -qE '^[[:space:]]*${'$'}key[[:space:]]*=' '${configPath(name)}' 2>/dev/null && echo yes || echo no")
+            .output.contains("yes")
+
+    /** The start that lets Droidspaces do the mount itself. */
+    suspend fun startWithZygoneFlag(name: String): ShellResult =
+        Shell.su("$BIN --name='$name' --zygone start", 120_000)
+
+    /**
+     * The container's own Zygone Display switch, written where Droidspaces keeps it.
+     *
+     * A copy is kept beside it first: this is the daemon's file, and the app edits
+     * one line of it, so a wrong edit has to be recoverable.
+     */
+    suspend fun setZygoneKey(name: String, on: Boolean): ShellResult {
+        val cfg = configPath(name)
+        val value = if (on) "1" else "0"
+        return Shell.su(
+            "cp -f '$cfg' '$cfg.bak-distros' 2>/dev/null; " +
+                "if grep -qE '^[[:space:]]*enable_zygone[[:space:]]*=' '$cfg'; then " +
+                "sed -i -E 's/^[[:space:]]*enable_zygone[[:space:]]*=.*/enable_zygone=${'$'}value/' '$cfg'; " +
+                "else printf '\\nenable_zygone=${'$'}value\\n' >> '$cfg'; fi; " +
+                "grep -E '^[[:space:]]*enable_zygone[[:space:]]*=' '$cfg'",
+            20_000,
+        )
+    }
+
     /** Where a detached start writes Droidspaces' own words. */
     fun startLogPath(name: String): String = "/data/local/tmp/distros-start-${dirName(name)}.log"
 

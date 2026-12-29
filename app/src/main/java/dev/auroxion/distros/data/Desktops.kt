@@ -32,6 +32,7 @@ data class DesktopOption(
 object Desktops {
 
     const val PHOSH = "phosh"
+    const val PLASMA_MOBILE = "plasma-mobile"
 
     val options = listOf(
         DesktopOption(
@@ -47,12 +48,16 @@ object Desktops {
             ),
         ),
         DesktopOption(
-            id = "plasma-mobile",
+            id = PLASMA_MOBILE,
             label = "Plasma Mobile",
-            blurb = "KDE's phone desktop. zygone ships a unit for it, but this app does not set it up yet.",
-            available = false,
-            packages = mapOf("debian" to "plasma-mobile", "arch" to "plasma-mobile"),
-            notYet = "zygone has a unit for it; the app's own setup for it is not written.",
+            blurb = "KDE's phone shell. Started the way KDE starts it: the session script, which sets the phone platform, applies KDE's mobile config and hands over to Plasma with the mobile shell package.",
+            available = true,
+            packages = mapOf(
+                "arch" to "plasma-mobile + plasma-settings, plasma-keyboard, kscreen, bluedevil",
+                "debian" to "plasma-mobile + plasma-settings, maliit-keyboard, kscreen, bluedevil",
+                "fedora" to "plasma-mobile + plasma-settings, kscreen",
+                "alpine" to "plasma-mobile (community)",
+            ),
         ),
         DesktopOption(
             id = "xfce",

@@ -84,6 +84,109 @@ object DesktopInstall {
     }
 
     /**
+     * The KDE Plasma Mobile set for that family.
+     *
+     * Read from the distributions themselves: Arch's plasma-mobile depends on kwin,
+     * plasma-workspace, plasma-nano, plasma-nm, plasma-pa, plasma-keyboard, powerdevil,
+     * milou and layer-shell-qt, and carries kscreen, plasma-settings and bluedevil as
+     * optional; Debian trixie's plasma-mobile depends on the same shell pieces with
+     * maliit-keyboard instead of plasma-keyboard and xdg-desktop-portal-kde alongside.
+     * The keyboard package is the one that really differs, which is why it is named
+     * per family rather than assumed.
+     */
+    fun kdePlan(reading: Reading): Plan? {
+        val f = reading.family
+        fun has(vararg words: String) = words.any { f.split(' ', '=').any { w -> w == it } }
+        return when {
+            has("arch") -> Plan(
+                "Arch",
+                "pacman",
+                listOf(
+                    "plasma-mobile", "plasma-settings", "plasma-keyboard", "plasma-nm", "plasma-pa",
+                    "powerdevil", "milou", "kscreen", "xdg-desktop-portal-kde", "bluedevil",
+                ),
+                "",
+                "Arch's plasma-mobile is in extra and pulls kwin, plasma-workspace and plasma-nano itself; plasma-settings, kscreen and bluedevil are its optional pieces, named here because a phone needs them.",
+                "archlinux.org",
+            )
+            has("debian", "ubuntu") -> Plan(
+                "Debian",
+                "apt",
+                listOf(
+                    "plasma-mobile", "plasma-settings", "maliit-keyboard", "kscreen",
+                    "xdg-desktop-portal-kde", "bluedevil",
+                ),
+                "",
+                "Debian trixie's plasma-mobile pulls plasma-workspace, plasma-nano, plasma-nm, plasma-pa, powerdevil and milou, and depends on maliit-keyboard rather than plasma-keyboard.",
+                "deb.debian.org",
+            )
+            has("fedora") -> Plan(
+                "Fedora",
+                "dnf",
+                listOf("plasma-mobile", "plasma-settings", "kscreen", "xdg-desktop-portal-kde"),
+                "",
+                "Fedora packages plasma-mobile officially; the keyboard comes from whatever the shell pulls, so this set names no keyboard of its own.",
+                "dl.fedoraproject.org",
+            )
+            has("alpine") -> Plan(
+                "Alpine",
+                "apk",
+                listOf("plasma-mobile"),
+                "",
+                "Alpine carries plasma-mobile in community (edge), so the community repository has to be enabled by the image's own /etc/apk/repositories.",
+                "dl-cdn.alpinelinux.org",
+            )
+            else -> null
+        }
+    }
+
+    /** Which of these the container already has, asked with its own package manager. */
+    suspend fun installedIn(name: String, manager: String, pkgs: List<String>): Set<String> {
+        if (pkgs.isEmpty()) return emptySet()
+        val list = pkgs.joinToString(" ")
+        val loop = when (manager) {
+            "pacman" -> "for p in $list; do pacman -Q \"\$p\" >/dev/null 2>&1 && echo \"\$p\"; done"
+            "apt" -> "for p in $list; do dpkg -s \"\$p\" >/dev/null 2>&1 && echo \"\$p\"; done"
+            "dnf" -> "for p in $list; do rpm -q \"\$p\" >/dev/null 2>&1 && echo \"\$p\"; done"
+            "apk" -> "for p in $list; do apk info -e \"\$p\" >/dev/null 2>&1 && echo \"\$p\"; done"
+            else -> return emptySet()
+        }
+        val out = Shell.su("${Ds.BIN} --name='$name' run '$loop'", 60_000).output
+        return out.lines().map { it.trim() }.filter { it in pkgs }.toSet()
+    }
+
+    /**
+     * Which of these the distro's own repository offers, asked before anything is
+     * installed. A name the repository does not have is named in the report instead
+     * of failing the whole run.
+     */
+    suspend fun availableIn(name: String, manager: String, pkgs: List<String>): Set<String> {
+        if (pkgs.isEmpty()) return emptySet()
+        val list = pkgs.joinToString(" ")
+        val loop = when (manager) {
+            "pacman" -> "for p in $list; do pacman -Si \"\$p\" >/dev/null 2>&1 && echo \"\$p\"; done"
+            "apt" -> "for p in $list; do apt-cache show \"\$p\" >/dev/null 2>&1 && echo \"\$p\"; done"
+            "dnf" -> "for p in $list; do dnf -q info \"\$p\" >/dev/null 2>&1 && echo \"\$p\"; done"
+            "apk" -> "for p in $list; do apk search -e \"\$p\" >/dev/null 2>&1 && echo \"\$p\"; done"
+            else -> return emptySet()
+        }
+        val out = Shell.su("${Ds.BIN} --name='$name' run '$loop'", 90_000).output
+        return out.lines().map { it.trim() }.filter { it in pkgs }.toSet()
+    }
+
+    /** The install for exactly the names that are missing, in one transaction. */
+    fun installCommand(manager: String, pkgs: List<String>): String {
+        val list = pkgs.joinToString(" ")
+        return when (manager) {
+            "pacman" -> "pacman -Sy --noconfirm $list"
+            "apt" -> "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $list"
+            "dnf" -> "dnf install -y $list"
+            "apk" -> "apk add --no-cache $list"
+            else -> ""
+        }
+    }
+
+    /**
      * Whether the container can reach the network at all. Null means it answered,
      * a string means it could not (and says how it was asked). A container with
      * no checking tool at all is reported as unknown, not as reachable.

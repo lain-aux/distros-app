@@ -42,6 +42,7 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
     val installs by Registry.deskInstalls.collectAsState()
     val state = installs[name]
     var plan by remember(name) { mutableStateOf<DesktopInstall.Plan?>(null) }
+    var kdePlan by remember(name) { mutableStateOf<DesktopInstall.Plan?>(null) }
     var reading by remember(name) { mutableStateOf<DesktopInstall.Reading?>(null) }
     var asking by remember(name) { mutableStateOf(false) }
 
@@ -52,6 +53,7 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
             val r = runCatching { DesktopInstall.read(name) }.getOrNull()
             reading = r ?: DesktopInstall.Reading("", "", "")
             plan = r?.let { DesktopInstall.plan(it) }
+            kdePlan = r?.let { DesktopInstall.kdePlan(it) }
         }
     }
 
@@ -118,7 +120,15 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
                     TextButton(onClick = {
                         asking = false
                         vm.installDesktop(name)
-                    }) { Text("Install") }
+                    }) { Text("Install Phosh") }
+                }
+                // Plasma Mobile is the other real path, and it is set up in its own
+                // order: packages, then KDE's own files, and the screen last.
+                kdePlan?.let {
+                    TextButton(onClick = {
+                        asking = false
+                        vm.installKde(name)
+                    }) { Text("Set up Plasma Mobile") }
                 }
             },
             dismissButton = { TextButton(onClick = { asking = false }) { Text("Cancel") } },

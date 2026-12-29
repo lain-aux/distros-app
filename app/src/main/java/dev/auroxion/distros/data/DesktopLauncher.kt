@@ -58,8 +58,17 @@ object DesktopLauncher {
     private val RECIPES = listOf(
         // Plasma Mobile and Plasma are Qt: the platform has to be said, because the
         // image's own wrapper is no longer what sets it.
+        // KDE's own session script, which is where the phone platform is set:
+        // PLASMA_PLATFORM=phone:handset, the mobile shell package, and the
+        // envmanager pass that writes the phone kwinrc and look and feel. The two
+        // variables below are what KDE's developer docs list for a KDE app started
+        // outside the shell, so the session does not start as a bare Qt app.
         Recipe("plasma-mobile", "/usr/bin/startplasmamobile", "Plasma Mobile", true,
-            env = mapOf("QT_QPA_PLATFORM" to "wayland")),
+            env = mapOf(
+                "QT_QPA_PLATFORM" to "wayland",
+                "XDG_CURRENT_DESKTOP" to "KDE",
+                "KDE_FULL_SESSION" to "1",
+            )),
         Recipe("plasma", "/usr/bin/startplasma-wayland", "Plasma", true,
             env = mapOf("QT_QPA_PLATFORM" to "wayland")),
         Recipe("xfce", "/usr/bin/startxfce4", "XFCE", false),
