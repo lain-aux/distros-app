@@ -197,6 +197,32 @@ object Ds {
         return ZygoneDisplay.NONE
     }
 
+    /** One key from the container's settings, as written. */
+    suspend fun configKey(name: String, key: String): String? {
+        val cfg = configPath(name)
+        val out = Shell.su("grep -E '^[[:space:]]*${'$'}key[[:space:]]*=' '$cfg' 2>/dev/null | head -n 1", 20_000).output
+        val line = out.lines().firstOrNull { it.contains("=") } ?: return null
+        return line.substringAfter("=").trim()
+    }
+
+    /** Writes one key in the container's own settings, keeping a copy beside it. */
+    suspend fun setConfigKey(name: String, key: String, value: String): ShellResult {
+        val cfg = configPath(name)
+        return Shell.su(
+            "cp -f '$cfg' '$cfg.bak-distros' 2>/dev/null; " +
+                "if grep -qE '^[[:space:]]*${'$'}key[[:space:]]*=' '$cfg'; then " +
+                "sed -i -E 's/^[[:space:]]*${'$'}key[[:space:]]*=.*/${'$'}key=${'$'}value/' '$cfg'; " +
+                "else printf '\\n${'$'}key=${'$'}value\\n' >> '$cfg'; fi; " +
+                "grep -E '^[[:space:]]*${'$'}key[[:space:]]*=' '$cfg'",
+            20_000,
+        )
+    }
+
+    /** Whether the container can see a DRM render node, which KWin needs to draw. */
+    suspend fun guestRenderNode(name: String): Boolean =
+        Shell.su("$BIN --name='$name' run 'ls /dev/dri 2>/dev/null | grep -c ^renderD'", 20_000)
+            .output.trim().toIntOrNull()?.let { it > 0 } ?: false
+
     /** Whether the container's own settings carry this key at all. */
     suspend fun hasConfigKey(name: String, key: String): Boolean =
         Shell.su("grep -qE '^[[:space:]]*${'$'}key[[:space:]]*=' '${configPath(name)}' 2>/dev/null && echo yes || echo no")
@@ -345,26 +371,47 @@ object Ds {
      * can own. Then the desktop's own log says what it did with them.
      */
     suspend fun guestReport(name: String): String {
-        val checks = listOf(
-            "the bind, as the container sees it" to "grep /run/zygone /proc/mounts",
-            "the folder, as the container sees it" to "ls -la /run/zygone",
-            "the socket" to "test -S /run/zygone/wayland-0 && echo present || echo missing",
-            "the env file" to "cat /run/zygone/env",
-            "the runtime dirs" to "ls -ld /run/user/* 2>&1",
-            "the desktop process" to "ps -o pid,user,args -p \$(cat /tmp/zygone-desktop.pid 2>/dev/null) 2>/dev/null",
-            "the image's desktop command" to "ls -l /usr/local/bin/desktop /usr/bin/desktop 2>&1; head -n 1 /usr/local/bin/desktop 2>/dev/null",
-            "the accounts in this distro" to "awk -F: '$3 >= 1000 && $3 < 65534 {print $1, $3, $6}' /etc/passwd 2>&1; id -un",
-            "/dev/shm" to "touch /dev/shm/.probe && echo writable || echo not-writable; rm -f /dev/shm/.probe",
-            "the desktop pid" to "cat /tmp/zygone-desktop.pid 2>/dev/null; kill -0 \$(cat /tmp/zygone-desktop.pid 2>/dev/null) 2>/dev/null && echo alive || echo dead",
-            "the desktop log" to "tail -n 25 /tmp/zygone-desktop.log 2>&1",
-            "systemd, if the image has it" to "if command -v systemctl >/dev/null 2>&1; then systemctl --failed --no-legend 2>&1 | head -10; ls /etc/systemd/system/zygone-* 2>/dev/null; else echo no systemd in this image; fi",
-        )
-        val parts = mutableListOf<String>()
-        for ((label, command) in checks) {
-            val out = Shell.su("$BIN --name='$name' run '$command'", 25_000).output
-            parts += "$label:\n" + out.ifBlank { "(nothing)" }
-        }
-        return parts.joinToString("\n\n")
+        // One script, written into the container and run by name, instead of a dozen
+        // commands each wrapped in single quotes. That wrapping is what silently broke
+        // the accounts check: the caller's quotes ended at the first inner one, so the
+        // container got a fragment and the report read "can't create =: Read-only file
+        // system". A file has no quoting problem at all.
+        val script = """
+echo "== the bind, as the container sees it"; grep /run/zygone /proc/mounts 2>&1
+echo; echo "== the folder, as the container sees it"; ls -la /run/zygone 2>&1
+echo; echo "== the socket"; test -S /run/zygone/wayland-0 && echo present || echo missing
+echo; echo "== the env file"; cat /run/zygone/env 2>&1
+echo; echo "== the runtime dirs"; ls -ld /run/user/* 2>&1
+echo; echo "== the desktop process"; ps -o pid,user,args -p "${'$'}(cat /tmp/zygone-desktop.pid 2>/dev/null)" 2>/dev/null
+echo; echo "== the image's desktop command"; ls -l /usr/local/bin/desktop /usr/bin/desktop 2>&1; head -n 1 /usr/local/bin/desktop 2>/dev/null
+echo; echo "== the accounts in this distro"; awk -F: '${'$'}3 >= 1000 && ${'$'}3 < 65534 {print ${'$'}1, ${'$'}3, ${'$'}6}' /etc/passwd 2>&1; id -un
+echo; echo "== /dev/shm"; touch /dev/shm/.probe && echo writable || echo not-writable; rm -f /dev/shm/.probe
+echo; echo "== the desktop pid"; cat /tmp/zygone-desktop.pid 2>/dev/null; kill -0 "${'$'}(cat /tmp/zygone-desktop.pid 2>/dev/null)" 2>/dev/null && echo alive || echo dead
+echo; echo "== the desktop log"; tail -n 25 /tmp/zygone-desktop.log 2>&1
+echo; echo "== systemd, if the image has it"
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --failed --no-legend 2>&1 | head -10
+  ls /etc/systemd/system/zygone-* 2>/dev/null
+  for f in /etc/systemd/system/zygone-*.service; do
+    [ -e "${'$'}f" ] || continue
+    u=${'$'}(basename "${'$'}f")
+    echo; echo "== unit ${'$'}u: status"; systemctl status "${'$'}u" --no-pager -l 2>&1 | head -n 30
+    echo "== unit ${'$'}u: journal"; journalctl -u "${'$'}u" --no-pager -n 80 2>&1 | tail -n 80
+  done
+else
+  echo "no systemd in this image"
+fi
+echo; echo "== the GPU nodes in the container"; ls -l /dev/dri 2>&1; echo "renderD: ${'$'}(ls /dev/dri 2>/dev/null | grep -c '^renderD')"
+echo; echo "== the kernel config in the container"; zcat /proc/config.gz 2>/dev/null | grep -E "CONFIG_DRM_VGEM|CONFIG_MALI_DMA_FENCE|CONFIG_DRM_VIRTIO_GPU" || echo "no /proc/config.gz in the container"
+echo; echo "== vulkan in the container"; ls /usr/share/vulkan/icd.d 2>&1; command -v vulkaninfo >/dev/null 2>&1 && vulkaninfo --summary 2>&1 | head -40 || echo "vulkaninfo is not installed in this image"
+"""
+        val encoded = android.util.Base64.encodeToString(script.toByteArray(), android.util.Base64.NO_WRAP)
+        val out = Shell.su(
+            "$BIN --name='$name' run 'echo $encoded | base64 -d > /tmp/distros-report.sh && " +
+                "chmod 0755 /tmp/distros-report.sh && /tmp/distros-report.sh'",
+            120_000,
+        ).output
+        return out.ifBlank { "(the container gave no answer)" }
     }
 
     /**

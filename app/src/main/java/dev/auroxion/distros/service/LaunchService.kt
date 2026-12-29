@@ -1018,6 +1018,13 @@ class LaunchService : Service() {
                     if (kwinAlive) break
                 }
                 if (!kwinAlive) {
+                    val renderNode = runCatching { Ds.guestRenderNode(name) }.getOrDefault(true)
+                    if (!renderNode) {
+                        desktopNote = (desktopNote + " There is no /dev/dri/renderD128 in this container, and KWin needs a DRM render node to " +
+                            "draw; VirGL on or off does not change that. The desktop is installed and the session starts, but nothing can " +
+                            "reach the screen until the container has a render node.").trim()
+                        Journal.record("kwin in '$name': no render node", 1, desktopNote)
+                    }
                     kwinLines = runCatching { Ds.unitJournal(name, unit) }.getOrDefault("")
                         .lines().filter { it.contains("kwin", true) || it.contains("composit", true) }
                         .takeLast(6).joinToString(" ")
