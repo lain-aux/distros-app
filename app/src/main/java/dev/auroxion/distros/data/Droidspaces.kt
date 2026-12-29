@@ -514,13 +514,37 @@ object Ds {
         Shell.su("$BIN --name='$name' run 'test -d /run/systemd/system && echo yes || echo no'", 20_000)
             .output.contains("yes")
 
-    suspend fun unitEnabled(name: String, unit: String): Boolean =
-        Shell.su("$BIN --name='$name' run 'systemctl is-enabled $unit 2>/dev/null'", 20_000)
-            .output.contains("enabled")
+    /**
+     * Whether the unit is enabled, compared exactly.
+     *
+     * "contains" is what made this wrong once already: "disabled" contains
+     * "enabled", and "inactive" contains "active", so a substring test answers yes
+     * for both. The exit code is checked too, because a unit that does not exist
+     * exits non-zero with nothing on stdout.
+     */
+    suspend fun unitEnabled(name: String, unit: String): Boolean {
+        val r = Shell.su("$BIN --name='$name' run 'systemctl is-enabled $unit 2>/dev/null'", 20_000)
+        val answer = r.output.trim().lineSequence().firstOrNull()?.trim().orEmpty()
+        return r.ok && (answer == "enabled" || answer == "enabled-runtime")
+    }
 
-    suspend fun unitActive(name: String, unit: String): Boolean =
-        Shell.su("$BIN --name='$name' run 'systemctl is-active $unit 2>/dev/null'", 20_000)
-            .output.trim().contains("active")
+    /** Whether the unit is active, compared exactly against "active". */
+    suspend fun unitActive(name: String, unit: String): Boolean {
+        val r = Shell.su("$BIN --name='$name' run 'systemctl is-active $unit 2>/dev/null'", 20_000)
+        return r.ok && r.output.trim() == "active"
+    }
+
+    /** The unit's state as its own words, for the journal. */
+    suspend fun unitState(name: String, unit: String): String =
+        Shell.su("$BIN --name='$name' run 'systemctl is-enabled $unit 2>&1; systemctl is-active $unit 2>&1; echo rc=\$?'", 20_000)
+            .output.trim().replace("\n", " / ")
+
+    /** What the unit itself says, and what it logged: the evidence a failed unit owes. */
+    suspend fun unitStatus(name: String, unit: String): String =
+        Shell.su("$BIN --name='$name' run 'systemctl status $unit --no-pager -l 2>&1 | head -n 30'", 30_000).output
+
+    suspend fun unitJournal(name: String, unit: String): String =
+        Shell.su("$BIN --name='$name' run 'journalctl -u $unit -n 40 --no-pager 2>&1'", 30_000).output
 
     /**
      * Starts the container's own desktop unit, and enables it when it was shipped

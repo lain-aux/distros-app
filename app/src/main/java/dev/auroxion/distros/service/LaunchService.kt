@@ -926,24 +926,89 @@ class LaunchService : Service() {
             val unit = units.first().substringAfterLast('/')
             val enabled = runCatching { Ds.unitEnabled(name, unit) }.getOrDefault(false)
             val active = runCatching { Ds.unitActive(name, unit) }.getOrDefault(false)
-            if (!active) runCatching { Ds.startUnit(name, unit, enable = !enabled) }
-            val nowActive = if (active) true else runCatching { Ds.unitActive(name, unit) }.getOrDefault(false)
-            Registry.launch(
-                LaunchState(
-                    name, LaunchStage.Desktop,
-                    when {
-                        active -> "The container's own desktop is running: $unit"
-                        nowActive -> "Started the container's own desktop: $unit"
-                        else -> "The container's desktop unit would not start: $unit"
-                    },
+            // The start is logged with its own exit code and words: "enable --now" that
+            // silently does nothing leaves the unit disabled, which is exactly what a
+            // real run showed, so the answer is kept rather than assumed.
+            // The unit's own condition is the socket. The app starts it only once
+            // the socket is really there, so the condition is met when systemd
+            // evaluates it, which is the whole reason a unit enabled at boot never
+            // runs: it is evaluated once, before zygone has served the container.
+            var socketThere = runCatching { Ds.guestSocket(name) }.getOrDefault(false)
+            if (!socketThere) {
+                val until = System.currentTimeMillis() + SOCKET_WAIT_MS
+                while (System.currentTimeMillis() < until && !socketThere) {
+                    delay(1_000)
+                    socketThere = runCatching { Ds.guestSocket(name) }.getOrDefault(false)
+                }
+            }
+            if (!socketThere) {
+                Journal.record(
+                    "container desktop unit '$unit' in '$name'",
+                    1,
+                    "not started: /run/zygone/wayland-0 is not in the container, which is this unit's own start condition",
                 )
-            )
-            Journal.record("container desktop unit '$unit' in '$name'", if (nowActive) 0 else 1, "enabled=$enabled active=$active now=$nowActive")
-            if (!nowActive) {
+                unitNote = (unitNote + " /run/zygone/wayland-0 is not in the container, so $unit would be skipped by its own " +
+                    "start condition; the app started the session itself instead.").trim()
                 useUnit = false
-                desktopNote = (desktopNote + " " + "The image's own unit $unit is there but would not run (enabled=$enabled, active=$active), " +
-                    "so the app started the session itself instead.").trim()
                 plan = resolveDesktop(name, prefs, desktopOverride, emptyList()).plan
+            }
+            var startCode = 0
+            var startWords = ""
+            if (useUnit && !active) {
+                val started = runCatching { Ds.startUnit(name, unit, enable = !enabled) }.getOrNull()
+                startCode = started?.code ?: -1
+                startWords = started?.output?.take(600).orEmpty()
+                Journal.record(
+                    "starting container desktop unit '$unit' in '$name'",
+                    startCode,
+                    (if (enabled) "systemctl start" else "systemctl enable --now") + " -> rc=$startCode " + startWords,
+                )
+            }
+            // Asked again after the start, so what is reported is the unit's state
+            // and not what was asked of it.
+            val activeAfter = runCatching { Ds.unitActive(name, unit) }.getOrDefault(false)
+            val enabledAfter = runCatching { Ds.unitEnabled(name, unit) }.getOrDefault(enabled)
+            Journal.record(
+                "container desktop unit '$unit' in '$name'",
+                if (activeAfter) 0 else 1,
+                "enabled=$enabled active=$active started=${!active} rc=$startCode -> enabled=$enabledAfter active=$activeAfter" +
+                    (if (startWords.isBlank()) "" else " | start said: " + startWords.lines().take(3).joinToString(" ")),
+            )
+            // is-active is not proof that a desktop is running. The only proof is
+            // the socket being held by a process inside the container (or a session
+            // process in ps), so an active unit gets a short window to take it. One
+            // that reports active and holds nothing has failed, whatever systemd
+            // says, and its own status and journal are captured here because they
+            // are the evidence that explains it.
+            var unitHolds = false
+            if (activeAfter) {
+                Registry.launch(LaunchState(name, LaunchStage.Desktop, "The container's unit is active: $unit, waiting for it to take the socket"))
+                notify(buildNotification(name, "Waiting for $unit to take the socket", showActions = false))
+                val startedAt = System.currentTimeMillis()
+                while (System.currentTimeMillis() - startedAt < UNIT_PROOF_MS) {
+                    if (runCatching { Ds.guestLive(name, true) }.getOrDefault(false) == true) { unitHolds = true; break }
+                    delay(1_000)
+                }
+            }
+            if (unitHolds) {
+                Registry.launch(LaunchState(name, LaunchStage.Desktop, "The container's own desktop is running: $unit"))
+            } else {
+                val status = runCatching { Ds.unitStatus(name, unit) }.getOrDefault("(no status)")
+                val journal = runCatching { Ds.unitJournal(name, unit) }.getOrDefault("(no journal)")
+                Journal.record(
+                    "container desktop unit '$unit' did not take the socket in '$name'",
+                    1,
+                    "enabled=$enabledAfter active=$activeAfter\n\n--- systemctl status ---\n$status\n\n--- journal ---\n$journal",
+                )
+                useUnit = false
+                desktopNote = (desktopNote + " " + "The image's own unit $unit " +
+                    (if (activeAfter) "reports active but nothing in the container holds zygone's socket" else "would not run") +
+                    " (enabled=$enabledAfter, active=$activeAfter), so the app started the session itself. " +
+                    "Its own status and journal are in the launch journal.").trim()
+                plan = resolveDesktop(name, prefs, desktopOverride, emptyList()).plan
+                Registry.launch(
+                    LaunchState(name, LaunchStage.Desktop, "The container's unit $unit did not take the socket; starting the session directly")
+                )
             }
         }
         if (useUnit) {
@@ -1060,7 +1125,10 @@ class LaunchService : Service() {
                 // socket, as that user, before anything starts. The socket is
                 // a unix socket, so this is a permission question, and the
                 // answer decides whether virpipe can work at all.
-                if (virglPath) desktopNote = virglConnectNote(name, plan.user, desktopNote)
+                // KWin is not wlroots, and /tmp/.virgl_test is the wlroots virgl
+                // path (it exists for ztMETRO). Asking a KDE session whether it can
+                // reach that socket says nothing about whether it drew.
+                if (virglPath && plan.wlroots) desktopNote = virglConnectNote(name, plan.user, desktopNote)
                 Registry.launch(
                     LaunchState(name, LaunchStage.Desktop, "Starting ${plan.command} as ${plan.user}, from ${plan.foundBy}")
                 )
@@ -2073,6 +2141,12 @@ class LaunchService : Service() {
         const val ACTION_START = "dev.auroxion.distros.LAUNCH"
 
         /** Return to the desktop: `zygone show` when a daemon is there, a launch only when none is. */
+        /** How long an active unit gets to take zygone's socket before it counts as failed. */
+        private const val UNIT_PROOF_MS = 20_000L
+
+        /** How long to wait for zygone's socket before deciding a unit cannot start. */
+        private const val SOCKET_WAIT_MS = 12_000L
+
         const val ACTION_OPEN = "dev.auroxion.distros.OPEN"
         const val ACTION_SHOW = "dev.auroxion.distros.SHOW_DESKTOP"
         const val ACTION_INSTALL_DESKTOP = "dev.auroxion.distros.INSTALL_DESKTOP"

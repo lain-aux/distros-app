@@ -166,12 +166,193 @@ object KdeRecipe {
         var waited = 0
         while (waited < 40) {
             if (runCatching { Ds.guestSocket(name) }.getOrDefault(false)) {
-                return Screen(route, true, "The container has zygone's socket at /run/zygone/wayland-0, by $route.")
+                // The socket is there, so the container's own path and service units
+                // can do the starting: they are what zygone documents, and the app's
+                // own session stays as the fallback when they do not.
+                val units = runCatching { startService(name) }.getOrNull()
+                val note = "The container has zygone's socket at /run/zygone/wayland-0, by $route." +
+                    (units?.note?.let { " " + it } ?: "")
+                return Screen(route, true, note)
             }
             kotlinx.coroutines.delay(1_000)
             waited += 1
         }
         return Screen(route, false, "The screen was arranged by $route, but /run/zygone/wayland-0 is not in the container after 40 seconds.")
+    }
+
+    /**
+     * The container's own session unit, started directly once the socket is there.
+     *
+     * The unit carries ConditionPathExists=/run/zygone/wayland-0, which systemd
+     * evaluates when the unit is started. At boot the socket does not exist yet, so
+     * a unit enabled for boot is skipped with "start condition unmet", reported
+     * inactive with an empty journal, and never retried. zygone ships a .path unit
+     * for that, but a container may not have it, so the app does not depend on one:
+     * it starts the service itself, at the moment it already knows the socket
+     * exists, which is the condition the unit asks for.
+     */
+    private const val SERVICE_UNIT = """[Unit]
+Description=Plasma Mobile on Zygone's screen
+Conflicts=zygone-plasma.service zygone-xfce.service zygone-x.service
+After=dbus.service
+# Skipped, without an error, while Zygone's daemon is not running.
+ConditionPathExists=/run/zygone/wayland-0
+
+[Service]
+Environment=HOME=/root XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=/run/zygone/wayland-0
+ExecStartPre=/bin/mkdir -p -m 700 /run/user/0
+ExecStartPre=-/usr/bin/pulseaudio --daemonize=yes --exit-idle-time=-1
+# dbus.service is the system bus. Plasma quits without a session bus, so it gets its own.
+ExecStart=/usr/bin/dbus-run-session /usr/bin/startplasmamobile
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+    const val UNIT_SERVICE = "zygone-plasma-mobile.service"
+
+    data class Units(
+        val written: Boolean = false,
+        val source: String = "",
+        val active: Boolean = false,
+        val conditionSkipped: Boolean = false,
+        val note: String = "",
+    )
+
+    /**
+     * Writes the unit when the container lacks it, starts it, and reports what
+     * systemd says afterwards.
+     *
+     * The text comes from zygone's own docs at the version installed in the
+     * container, with main as the fallback and the app's own copy last, so a
+     * container with no network still gets a working unit.
+     */
+    suspend fun startService(name: String): Units {
+        val present = runCatching {
+            Shell.su("${Ds.BIN} --name='$name' run 'test -f /etc/systemd/system/$UNIT_SERVICE && echo yes || echo no'", 20_000)
+                .output.contains("yes")
+        }.getOrDefault(false)
+        var source = "the unit already in the container"
+        var service = SERVICE_UNIT
+        if (!present) {
+            val version = runCatching { Zy.capabilities().version }.getOrNull()
+            val tags = listOfNotNull(version?.let { "v$it" }, version, "main").distinct()
+            source = "the app's own copy"
+            for (tag in tags) {
+                val s = fetch("https://raw.githubusercontent.com/ravindu644/zygone/$tag/docs/desktops/plasma-mobile/zygone-plasma-mobile.service")
+                if (s != null && s.contains("ExecStart")) {
+                    service = s
+                    source = "zygone's docs at $tag"
+                    break
+                }
+            }
+        }
+        val script = buildString {
+            append("set -u\n")
+            if (!present) {
+                append("printf '%s' ").append(shellQuote(service)).append(" > /etc/systemd/system/$UNIT_SERVICE\n")
+                append("systemctl daemon-reload\n")
+            }
+            // Started now, while the socket is there, which is the condition it asks.
+            // The container has no GPU render node, so KWin's compositing has to come
+            // from software EGL. The drop-in is written before the first start, not
+            // after a failure: on this display path the failure is "The used windowing
+            // system requires compositing" and KWin quits itself.
+            append("mkdir -p /etc/systemd/system/$UNIT_SERVICE.d\n")
+            append("printf '%s\\n' '[Service]' 'Environment=LIBGL_ALWAYS_SOFTWARE=1' > /etc/systemd/system/$UNIT_SERVICE.d/50-distros-software-gl.conf\n")
+            append("systemctl daemon-reload\n")
+            append("test -e /usr/lib/libEGL.so.1 && echo mesa=yes || echo mesa=no\n")
+            append("systemctl start $UNIT_SERVICE 2>&1; echo start-rc=\$?\n")
+            append("sleep 2\n")
+            append("systemctl is-active $UNIT_SERVICE 2>&1\n")
+            append("systemctl status $UNIT_SERVICE --no-pager -l 2>&1 | head -n 25\n")
+            append("echo '--- session processes ---'\n")
+            append("ps -A -o comm= 2>/dev/null | grep -E '^(startplasma|plasma_session|kwin_wayland|ksplashqml|plasmashell|kded6)' | sort -u | tr '\\n' ' '\n")
+            append("echo\n")
+        }
+        val r = runScript(name, script, 120_000)
+        val out = r.output
+        Journal.record("zygone session unit in '$name'", r.code, out.take(2500))
+        val active = out.lines().map { it.trim() }.any { it == "active" } && out.contains("start-rc=0")
+        val mesaThere = out.contains("mesa=yes")
+        // "Active" is not the desktop. KWin is the compositor, and on this display
+        // path it quits a few seconds in, leaving the rest of the session up with
+        // nothing drawing. So it is asked again after a wait, and zygone is asked
+        // whether it has a window.
+        var kwinAlive = false
+        if (active) {
+            for (i in 0 until 5) {
+                kotlinx.coroutines.delay(2_000)
+                kwinAlive = runCatching {
+                    Shell.su("${Ds.BIN} --name='$name' run 'ps -A -o comm= 2>/dev/null | grep -qx kwin_wayland && echo yes || echo no'", 20_000)
+                        .output.contains("yes")
+                }.getOrDefault(false)
+                if (kwinAlive) break
+            }
+        }
+        val kwinLines = if (active && !kwinAlive) {
+            runCatching { Ds.unitJournal(name, UNIT_SERVICE) }.getOrDefault("")
+                .lines().filter { it.contains("kwin", ignoreCase = true) || it.contains("composit", ignoreCase = true) }
+                .takeLast(6).joinToString(" ")
+        } else ""
+        val window = if (kwinAlive) runCatching { Zy.showDesktop().output.contains("shown", ignoreCase = true) }.getOrDefault(false) else false
+        val condition = out.lines().firstOrNull { it.contains("Condition", ignoreCase = true) && it.contains("was not met") }
+        val skipped = out.contains("condition unmet", ignoreCase = true) || condition != null
+        val sessionProcs = out.substringAfter("--- session processes ---", "").lines()
+            .map { it.trim() }.firstOrNull { it.isNotBlank() }.orEmpty()
+        val preStepFailed = out.contains("status=203") || out.contains("203/EXEC")
+        return Units(
+            written = r.ok && (!present || out.contains("start-rc=")),
+            source = source,
+            active = active,
+            conditionSkipped = skipped,
+            note = when {
+                active && kwinAlive && window ->
+                    "The container's own unit started the session ($source), KWin is running and zygone has its window" +
+                        (if (sessionProcs.isNotBlank()) ", session: $sessionProcs" else "") + "."
+                active && kwinAlive ->
+                    "The session is up and KWin is running ($source), but zygone does not see a window yet."
+                active ->
+                    "The desktop is installed and the container is fine, but the compositor will not start in it: KWin exited after the unit started" +
+                        (if (!mesaThere) ", and mesa is not in the container" else "") +
+                        (if (kwinLines.isNotBlank()) ". Its last lines: $kwinLines" else "") +
+                        ". That is this display path, not the install."
+                active -> "The container's own unit started the session ($source)" +
+                    (if (sessionProcs.isNotBlank()) ", running: $sessionProcs" else "") + "." +
+                    (if (preStepFailed) " Its pulseaudio pre-step exited 203/EXEC (pulseaudio is not in that container), which does not stop the session." else "")
+                skipped -> "The unit was skipped because its start condition was not met" +
+                    (condition?.let { ": " + it.trim() } ?: "") +
+                    ". That is an ordering problem, not a broken desktop: the socket was there when the app asked."
+                else -> "The unit would not start ($source); systemd's own status is in the journal."
+            },
+        )
+    }
+
+    /** One unit file's text, or null when it cannot be had. */
+    private fun fetch(url: String): String? = runCatching {
+        val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 5_000
+        c.readTimeout = 5_000
+        c.requestMethod = "GET"
+        try {
+            if (c.responseCode != 200) return null
+            c.inputStream.bufferedReader().readText().takeIf { it.isNotBlank() }
+        } finally {
+            c.disconnect()
+        }
+    }.getOrNull()
+
+    private fun shellQuote(text: String): String = "'" + text.replace("'", "'\\''") + "'"
+
+    /** Runs a script inside the container by name, never as a quoted argument. */
+    private suspend fun runScript(name: String, script: String, timeoutMs: Long): ShellResult {
+        val encoded = android.util.Base64.encodeToString(script.toByteArray(), android.util.Base64.NO_WRAP)
+        return Shell.su(
+            "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > /tmp/distros-kde-units.sh && " +
+                "chmod 0755 /tmp/distros-kde-units.sh && /tmp/distros-kde-units.sh'",
+            timeoutMs,
+        )
     }
 
     /** The report as the words the screen shows. */

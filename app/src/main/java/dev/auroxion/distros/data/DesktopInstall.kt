@@ -103,7 +103,7 @@ object DesktopInstall {
                 "pacman",
                 listOf(
                     "plasma-mobile", "plasma-settings", "plasma-keyboard", "plasma-nm", "plasma-pa",
-                    "powerdevil", "milou", "kscreen", "xdg-desktop-portal-kde", "bluedevil",
+                    "powerdevil", "milou", "kscreen", "xdg-desktop-portal-kde", "bluedevil", "pulseaudio", "mesa",
                 ),
                 "",
                 "Arch's plasma-mobile is in extra and pulls kwin, plasma-workspace and plasma-nano itself; plasma-settings, kscreen and bluedevil are its optional pieces, named here because a phone needs them.",
@@ -114,7 +114,7 @@ object DesktopInstall {
                 "apt",
                 listOf(
                     "plasma-mobile", "plasma-settings", "maliit-keyboard", "kscreen",
-                    "xdg-desktop-portal-kde", "bluedevil",
+                    "xdg-desktop-portal-kde", "bluedevil", "pulseaudio", "mesa",
                 ),
                 "",
                 "Debian trixie's plasma-mobile pulls plasma-workspace, plasma-nano, plasma-nm, plasma-pa, powerdevil and milou, and depends on maliit-keyboard rather than plasma-keyboard.",
@@ -123,7 +123,7 @@ object DesktopInstall {
             has("fedora") -> Plan(
                 "Fedora",
                 "dnf",
-                listOf("plasma-mobile", "plasma-settings", "kscreen", "xdg-desktop-portal-kde"),
+                listOf("plasma-mobile", "plasma-settings", "kscreen", "xdg-desktop-portal-kde", "pulseaudio", "mesa"),
                 "",
                 "Fedora packages plasma-mobile officially; the keyboard comes from whatever the shell pulls, so this set names no keyboard of its own.",
                 "dl.fedoraproject.org",
@@ -131,7 +131,7 @@ object DesktopInstall {
             has("alpine") -> Plan(
                 "Alpine",
                 "apk",
-                listOf("plasma-mobile"),
+                listOf("plasma-mobile", "pulseaudio", "mesa"),
                 "",
                 "Alpine carries plasma-mobile in community (edge), so the community repository has to be enabled by the image's own /etc/apk/repositories.",
                 "dl-cdn.alpinelinux.org",
