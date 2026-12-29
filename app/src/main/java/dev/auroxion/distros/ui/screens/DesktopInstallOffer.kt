@@ -43,6 +43,7 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
     val state = installs[name]
     var plan by remember(name) { mutableStateOf<DesktopInstall.Plan?>(null) }
     var kdePlan by remember(name) { mutableStateOf<DesktopInstall.Plan?>(null) }
+    var plasmaPlan by remember(name) { mutableStateOf<DesktopInstall.Plan?>(null) }
     var reading by remember(name) { mutableStateOf<DesktopInstall.Reading?>(null) }
     var asking by remember(name) { mutableStateOf(false) }
 
@@ -54,6 +55,7 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
             reading = r ?: DesktopInstall.Reading("", "", "")
             plan = r?.let { DesktopInstall.plan(it) }
             kdePlan = r?.let { DesktopInstall.kdePlan(it) }
+            plasmaPlan = r?.let { DesktopInstall.plasmaPlan(it) }
         }
     }
 
@@ -129,6 +131,12 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
                         asking = false
                         vm.installKde(name)
                     }) { Text("Set up Plasma Mobile") }
+                }
+                plasmaPlan?.let {
+                    TextButton(onClick = {
+                        asking = false
+                        vm.installPlasma(name)
+                    }) { Text("Set up Plasma") }
                 }
             },
             dismissButton = { TextButton(onClick = { asking = false }) { Text("Cancel") } },

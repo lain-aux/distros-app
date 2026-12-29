@@ -760,6 +760,11 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
         dev.auroxion.distros.service.LaunchService.installKde(getApplication(), name)
     }
 
+    /** Desktop Plasma: its own package set, its own unit, its own session. */
+    fun installPlasma(name: String) {
+        dev.auroxion.distros.service.LaunchService.installPlasma(getApplication(), name)
+    }
+
     /** Pin a distro's shortcut, through the launcher's own confirm dialog. */
     fun pinShortcut(
         name: String,

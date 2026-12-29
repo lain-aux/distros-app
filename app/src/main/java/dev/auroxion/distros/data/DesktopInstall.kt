@@ -140,6 +140,49 @@ object DesktopInstall {
         }
     }
 
+    /**
+     * Desktop Plasma, which is a different session from Plasma Mobile.
+     *
+     * KWin plus plasma-desktop, no mobile shell, and the same two pieces a container
+     * needs regardless: a compositor with software GL (there is no GPU render node
+     * in there) and pulseaudio, because zygone's unit starts it as a pre-step.
+     */
+    fun plasmaPlan(reading: Reading): Plan? {
+        val f = reading.family
+        fun has(vararg words: String) = words.any { f.split(' ', '=').any { w -> w == it } }
+        return when {
+            has("arch") -> Plan(
+                "Arch", "pacman",
+                listOf("plasma-desktop", "plasma-workspace", "kscreen", "xdg-desktop-portal-kde", "pulseaudio", "mesa"),
+                "",
+                "Arch's plasma-desktop and plasma-workspace from extra, which pull kwin; kscreen for the output, the portal for file dialogs, pulseaudio for the unit's pre-step and mesa for software GL.",
+                "archlinux.org",
+            )
+            has("debian", "ubuntu") -> Plan(
+                "Debian", "apt",
+                listOf("plasma-desktop", "plasma-workspace", "kwin-wayland", "kscreen", "xdg-desktop-portal-kde", "pulseaudio", "mesa"),
+                "",
+                "Debian trixie names the compositor kwin-wayland, so it is asked for by that name rather than assumed from plasma-desktop.",
+                "deb.debian.org",
+            )
+            has("fedora") -> Plan(
+                "Fedora", "dnf",
+                listOf("plasma-desktop", "kwin", "kscreen", "xdg-desktop-portal-kde", "pulseaudio", "mesa"),
+                "",
+                "Fedora's plasma-desktop with kwin named separately.",
+                "dl.fedoraproject.org",
+            )
+            has("alpine") -> Plan(
+                "Alpine", "apk",
+                listOf("plasma-desktop", "kwin", "kscreen", "pulseaudio", "mesa"),
+                "",
+                "Alpine's plasma-desktop is in community, so that repository has to be enabled by the image itself.",
+                "dl-cdn.alpinelinux.org",
+            )
+            else -> null
+        }
+    }
+
     /** Which of these the container already has, asked with its own package manager. */
     suspend fun installedIn(name: String, manager: String, pkgs: List<String>): Set<String> {
         if (pkgs.isEmpty()) return emptySet()

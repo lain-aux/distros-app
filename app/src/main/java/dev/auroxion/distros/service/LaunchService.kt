@@ -1,6 +1,7 @@
 package dev.auroxion.distros.service
 
 import dev.auroxion.distros.data.KdeRecipe
+import dev.auroxion.distros.data.PlasmaRecipe
 import dev.auroxion.distros.data.FailurePanel
 
 import android.app.Notification
@@ -200,6 +201,14 @@ class LaunchService : Service() {
                 // Never twice at once for one container.
                 if (Registry.deskInstallRunning(name)) return START_NOT_STICKY
                 installJob = scope.launch { installDesktop(name) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_INSTALL_PLASMA -> {
+                val name = intent.getStringExtra(EXTRA_NAME).orEmpty()
+                if (name.isBlank()) return START_NOT_STICKY
+                if (Registry.deskInstallRunning(name)) return START_NOT_STICKY
+                installJob = scope.launch { installPlasma(name) }
                 return START_NOT_STICKY
             }
 
@@ -1899,6 +1908,55 @@ class LaunchService : Service() {
      * named here rather than failing the run. Nothing is assumed from a distro name
      * or a version.
      */
+    private suspend fun installPlasma(name: String) {
+        val started = System.currentTimeMillis()
+        fun state(stage: String, family: String = "", detail: String = "", running: Boolean = true, failure: String? = null, finished: Boolean = false) =
+            Registry.DeskInstall(
+                name = name, stage = stage, command = "", family = family, detail = detail,
+                running = running, finished = finished, failure = failure,
+                elapsedSec = ((System.currentTimeMillis() - started) / 1000).toInt(),
+            )
+        try {
+            Registry.deskInstall(state("Reading the container's own /etc/os-release"))
+            notify(buildNotification(name, "Setting up desktop Plasma", showActions = false))
+            val ticker = scope.launch {
+                while (true) {
+                    delay(1_000)
+                    val now = Registry.deskInstalls.value[name] ?: return@launch
+                    if (!now.running) return@launch
+                    Registry.deskInstall(now.copy(elapsedSec = ((System.currentTimeMillis() - started) / 1000).toInt()))
+                }
+            }
+            val report = PlasmaRecipe.setUp(name)
+            if (!report.ok) {
+                ticker.cancel()
+                Registry.deskInstall(state("Desktop Plasma could not be set up", family = report.family,
+                    detail = report.log.joinToString("\n"), running = false, finished = true,
+                    failure = PlasmaRecipe.describe(report)))
+                notify(buildNotification(name, "Desktop Plasma setup did not finish", showActions = true))
+                return
+            }
+            Registry.deskInstall(state("Starting desktop Plasma", family = report.family, detail = report.log.joinToString("\n")))
+            val session = PlasmaRecipe.startSession(name)
+            ticker.cancel()
+            Journal.record("desktop Plasma in '$name'", 0, report.log.joinToString("; ") + " | " + session)
+            val started_ok = session.contains("is up:")
+            Registry.deskInstall(
+                state(
+                    if (started_ok) "Desktop Plasma is ready" else "Desktop Plasma is installed, the session did not come up",
+                    family = report.family,
+                    detail = (report.log + session).joinToString("\n"),
+                    running = false, finished = true,
+                    failure = if (started_ok) null else session,
+                )
+            )
+            notify(buildNotification(name, if (started_ok) "Desktop Plasma is ready in $name" else "Desktop Plasma is installed, the session did not come up", showActions = true))
+        } catch (t: Throwable) {
+            Registry.deskInstall(state("Desktop Plasma setup stopped", running = false, finished = true,
+                failure = "The setup stopped: ${Reasons.describe(t)}"))
+        }
+    }
+
     private suspend fun installKde(name: String) {
         val started = System.currentTimeMillis()
         fun state(stage: String, command: String = "", family: String = "", detail: String = "", running: Boolean = true, failure: String? = null, finished: Boolean = false) =
@@ -2151,6 +2209,7 @@ class LaunchService : Service() {
         const val ACTION_SHOW = "dev.auroxion.distros.SHOW_DESKTOP"
         const val ACTION_INSTALL_DESKTOP = "dev.auroxion.distros.INSTALL_DESKTOP"
         const val ACTION_INSTALL_KDE = "dev.auroxion.distros.INSTALL_KDE"
+        const val ACTION_INSTALL_PLASMA = "dev.auroxion.distros.INSTALL_PLASMA"
         const val ACTION_CANCEL_INSTALL = "dev.auroxion.distros.CANCEL_INSTALL"
         const val ACTION_STOP_CONTAINER = "dev.auroxion.distros.STOP_CONTAINER"
         const val EXTRA_NAME = "name"
@@ -2183,6 +2242,15 @@ class LaunchService : Service() {
             context.startService(
                 Intent(context, LaunchService::class.java)
                     .setAction(ACTION_INSTALL_DESKTOP)
+                    .putExtra(EXTRA_NAME, name)
+            )
+        }
+
+        /** Desktop Plasma: its own package set, its own unit, its own session. */
+        fun installPlasma(context: Context, name: String) {
+            context.startService(
+                Intent(context, LaunchService::class.java)
+                    .setAction(ACTION_INSTALL_PLASMA)
                     .putExtra(EXTRA_NAME, name)
             )
         }
