@@ -500,7 +500,7 @@ object Ds {
     private val GUEST_PROBE = "s=\$(test -S /run/zygone/wayland-0 && echo yes || echo no); " +
         "i=\$(grep \" /run/zygone/wayland-0\" /proc/net/unix 2>/dev/null | head -n 1 | awk \"{print \\$7}\"); " +
         "h=no; if [ -n \"\$i\" ] && ls -l /proc/[0-9]*/fd/* 2>/dev/null | grep -q \"socket:[\$i]\"; then h=yes; fi; " +
-        "p=no; if (ps -A -o comm= 2>/dev/null || ps -ef 2>/dev/null) | grep -Eq \"^(phoc|phosh|gnome-shell|startplasma|plasmashell|xfce4-session|sway|labwc|cage|weston|Xwayland|ztmetro)\"; then p=yes; fi; " +
+        "p=no; if (ps -A -o comm= 2>/dev/null || ps -ef 2>/dev/null) | grep -Eq \"^(phoc|phosh|gnome-shell|plasmashell|kwin_wayland|xfce4-session|sway|labwc|cage|weston|Xwayland|ztmetro)\"; then p=yes; fi; " +
         "echo \"socket=\$s holder=\$h session=\$p\""
 
     /**

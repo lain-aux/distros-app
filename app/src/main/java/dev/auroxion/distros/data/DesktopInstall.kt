@@ -50,32 +50,32 @@ object DesktopInstall {
             has("alpine") -> Plan(
                 "Alpine",
                 "apk",
-                listOf("phosh"),
-                "apk add --no-cache phosh",
+                listOf("phosh", "pulseaudio"),
+                "apk add --no-cache phosh pulseaudio",
                 "Alpine's phosh is in community (edge carries 0.59.0), so this needs the community repository enabled, which the image's own /etc/apk/repositories decides.",
                 "dl-cdn.alpinelinux.org",
             )
             has("debian", "ubuntu") -> Plan(
                 "Debian",
                 "apt",
-                listOf("phosh"),
-                "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends phosh",
+                listOf("phosh", "pulseaudio"),
+                "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends phosh pulseaudio",
                 "Debian's phosh (trixie carries 0.46.0) comes from the image's own sources; no repository is added.",
                 "deb.debian.org",
             )
             has("arch") -> Plan(
                 "Arch",
                 "pacman",
-                listOf("phosh", "squeekboard"),
-                "pacman -Sy --noconfirm phosh squeekboard",
+                listOf("phosh", "squeekboard", "pulseaudio"),
+                "pacman -Sy --noconfirm phosh squeekboard pulseaudio",
                 "Arch's phosh is in extra (0.59.0), with squeekboard as its on-screen keyboard.",
                 "archlinux.org",
             )
             has("fedora") -> Plan(
                 "Fedora",
                 "dnf",
-                listOf("phosh", "stevia-phosh-osk-provider"),
-                "dnf install -y phosh stevia-phosh-osk-provider",
+                listOf("phosh", "stevia-phosh-osk-provider", "pulseaudio"),
+                "dnf install -y phosh stevia-phosh-osk-provider pulseaudio",
                 "Fedora's phosh, with stevia as the on-screen keyboard provider.",
                 "dl.fedoraproject.org",
             )

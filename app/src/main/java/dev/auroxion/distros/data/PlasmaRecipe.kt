@@ -44,6 +44,7 @@ WantedBy=multi-user.target
         val installed: List<String> = emptyList(),
         val notPackaged: List<String> = emptyList(),
         val session: String = "",
+        val audio: String = "",
         val failure: String? = null,
         val log: List<String> = emptyList(),
     ) {
@@ -93,11 +94,14 @@ WantedBy=multi-user.target
             }
             installedNow += runCatching { DesktopInstall.installedIn(name, plan.manager, toInstall) }.getOrElse { emptySet() }.sorted()
         }
+        val audio = runCatching { AudioSetup.apply(name) }.getOrNull()
+        audio?.note()?.let { log += it }
         return Report(
             family = plan.family,
             already = already.sorted(),
             installed = installedNow,
             notPackaged = notPackaged,
+            audio = audio?.note().orEmpty(),
             log = log,
         )
     }
@@ -198,6 +202,7 @@ WantedBy=multi-user.target
         if (r.already.isNotEmpty()) append("Already there: ${r.already.joinToString(" ")}.\n")
         if (r.installed.isNotEmpty()) append("Installed now: ${r.installed.joinToString(" ")}.\n")
         if (r.notPackaged.isNotEmpty()) append("This distro does not package: ${r.notPackaged.joinToString(" ")}.\n")
+        if (r.audio.isNotBlank()) append(r.audio + "\n")
         if (r.session.isNotBlank()) append("\n${r.session}\n")
         r.failure?.let { append("\n$it") }
     }.trim()

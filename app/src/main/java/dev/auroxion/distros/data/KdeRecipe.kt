@@ -19,6 +19,7 @@ object KdeRecipe {
         val installed: List<String> = emptyList(),
         val notPackaged: List<String> = emptyList(),
         val settings: Boolean = false,
+        val audio: String = "",
         val failure: String? = null,
         val log: List<String> = emptyList(),
     ) {
@@ -85,6 +86,10 @@ object KdeRecipe {
         }
 
         val settings = runCatching { KdeSetup.apply(name, device) }.getOrNull()
+        // Sound, before the session: the session then finds a working server, and a
+        // silent desktop is a failure the note carries rather than one nobody sees.
+        val audio = runCatching { AudioSetup.apply(name) }.getOrNull()
+        audio?.note()?.let { log += it }
         val settingsOk = settings?.ok == true
         log += if (settingsOk) "KDE's own files written (lock on start, keyboard tuning, flashlight rule)"
         else "KDE's own files were not written: " + (settings?.output?.take(300) ?: "the container gave no answer")
@@ -105,6 +110,7 @@ object KdeRecipe {
             installed = installedNow,
             notPackaged = notPackaged.sorted(),
             settings = true,
+            audio = audio?.note().orEmpty(),
             log = log,
         )
     }
@@ -365,6 +371,7 @@ WantedBy=multi-user.target
             append("The session may start without it, and this is where it would show.\n")
         }
         if (r.settings) append("KDE's own files are in place: the screen locks on start, the keyboard is tuned, the flashlight rule is installed.\n")
+        if (r.audio.isNotBlank()) append(r.audio + "\n")
         r.failure?.let { append("\n$it") }
     }.trim()
 }

@@ -1,5 +1,6 @@
 package dev.auroxion.distros.service
 
+import dev.auroxion.distros.data.AudioSetup
 import dev.auroxion.distros.data.KdeRecipe
 import dev.auroxion.distros.data.PlasmaRecipe
 import dev.auroxion.distros.data.FailurePanel
@@ -999,7 +1000,31 @@ class LaunchService : Service() {
                     delay(1_000)
                 }
             }
-            if (unitHolds) {
+            // A KDE unit can be active with its compositor already dead: startplasma
+            // stays alive after KWin quits, so "a session process exists" is not the
+            // answer. KWin is asked for by name, and its own journal lines are kept
+            // for the note when it is gone.
+            val isKde = unit.contains("plasma", ignoreCase = true)
+            var kwinAlive = true
+            var kwinLines = ""
+            if (unitHolds && isKde) {
+                kwinAlive = false
+                for (i in 0 until 5) {
+                    delay(2_000)
+                    kwinAlive = runCatching {
+                        Shell.su("${Ds.BIN} --name='$name' run 'ps -A -o comm= 2>/dev/null | grep -qx kwin_wayland && echo yes || echo no'", 20_000)
+                            .output.contains("yes")
+                    }.getOrDefault(false)
+                    if (kwinAlive) break
+                }
+                if (!kwinAlive) {
+                    kwinLines = runCatching { Ds.unitJournal(name, unit) }.getOrDefault("")
+                        .lines().filter { it.contains("kwin", true) || it.contains("composit", true) }
+                        .takeLast(6).joinToString(" ")
+                    Journal.record("kwin in '$name' after $unit started", 1, kwinLines.ifBlank { "(the journal has no kwin lines)" })
+                }
+            }
+            if (unitHolds && kwinAlive) {
                 Registry.launch(LaunchState(name, LaunchStage.Desktop, "The container's own desktop is running: $unit"))
             } else {
                 val status = runCatching { Ds.unitStatus(name, unit) }.getOrDefault("(no status)")
@@ -1011,7 +1036,9 @@ class LaunchService : Service() {
                 )
                 useUnit = false
                 desktopNote = (desktopNote + " " + "The image's own unit $unit " +
-                    (if (activeAfter) "reports active but nothing in the container holds zygone's socket" else "would not run") +
+                    (if (activeAfter && !kwinAlive) "reports active but its compositor is gone: kwin_wayland exited" +
+                        (if (kwinLines.isNotBlank()) " (its last lines: $kwinLines)" else " (its journal has no kwin lines)")
+                    else if (activeAfter) "reports active but nothing in the container holds zygone's socket" else "would not run") +
                     " (enabled=$enabledAfter, active=$activeAfter), so the app started the session itself. " +
                     "Its own status and journal are in the launch journal.").trim()
                 plan = resolveDesktop(name, prefs, desktopOverride, emptyList()).plan
@@ -1221,7 +1248,10 @@ class LaunchService : Service() {
         // container at /tmp/.virgl_test. If that is missing, virpipe has
         // nothing to talk to and the desktop draws in software whatever the
         // environment says, so the launch says which it is.
-        if (virglPath) {
+        // KWin is not wlroots: /tmp/.virgl_test is the wlroots virgl path (it exists
+        // for ztMETRO), so this question means nothing for a KDE desktop and its
+        // answer was being read as "the desktop drew nothing".
+        if (virglPath && plan.wlroots) {
             val bridged = runCatching {
                 Shell.su(
                     "${Ds.BIN} --name='$name' run 'test -S ${dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET} && echo yes || echo no'",
@@ -2084,6 +2114,9 @@ class LaunchService : Service() {
             }
             val result = runCatching { DesktopInstall.install(name, plan.command) }
             ticker.cancel()
+            // Sound before the desktop is started: the same check the KDE recipes
+            // make, so a silent session is said out loud here too.
+            val audioNote = runCatching { AudioSetup.apply(name) }.getOrNull()?.note().orEmpty()
 
             val output = result.getOrNull()?.output.orEmpty()
             Journal.record("install a desktop in '$name': ${plan.command}", result.getOrNull()?.code ?: -1, output.take(4000))
@@ -2103,7 +2136,7 @@ class LaunchService : Service() {
 
             // Installed. The probe again, because a package that landed is not the
             // same thing as a session this app can start.
-            Registry.deskInstall(state("Installed. Looking for the desktop again", command = plan.command, family = plan.family, detail = output.lines().takeLast(4).joinToString("\n")))
+            Registry.deskInstall(state("Installed. Looking for the desktop again", command = plan.command, family = plan.family, detail = (output.lines().takeLast(4) + audioNote).joinToString("\n")))
             val found = runCatching { DesktopLauncher.discover(name) }.getOrNull()
             if (found == null || found.command == null) {
                 Registry.deskInstall(state("Installed, but no desktop was found", command = plan.command, family = plan.family, running = false, finished = true,
