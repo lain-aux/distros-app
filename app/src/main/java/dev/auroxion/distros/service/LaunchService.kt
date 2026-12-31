@@ -1162,11 +1162,11 @@ class LaunchService : Service() {
                 // which has no side effect, unlike asking it to show). The socket
                 // holder check is not one of them: it cannot see across the network
                 // namespace and said "no" in every dump.
-                val shownBefore = runCatching { dev.auroxion.distros.data.Zygone.shownCount() }.getOrDefault(0)
+                val shownBefore = runCatching { dev.auroxion.distros.data.Zy.shownCount() }.getOrDefault(0)
                 val startedAt = System.currentTimeMillis()
                 while (System.currentTimeMillis() - startedAt < UNIT_PROOF_MS) {
                     if (runCatching { Ds.guestLive(name, true) }.getOrDefault(false) == true) { unitHolds = true; break }
-                    if (runCatching { dev.auroxion.distros.data.Zygone.shownCount() }.getOrDefault(0) > shownBefore) {
+                    if (runCatching { dev.auroxion.distros.data.Zy.shownCount() }.getOrDefault(0) > shownBefore) {
                         unitHolds = true
                         break
                     }
