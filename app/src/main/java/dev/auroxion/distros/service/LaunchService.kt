@@ -945,6 +945,26 @@ class LaunchService : Service() {
                 gfx = adjusted
                 Journal.record("renderer for '$name': ${adjusted.resolved.label}", 1, adjusted.why)
             }
+            // Droidspaces' own switch is what puts GALLIUM_DRIVER=virpipe in the
+            // container's environment, so it is turned off where the container allows
+            // it. It is read when the container starts, so a running container keeps
+            // the old value until its next start; this launch clears the variables
+            // itself either way, and the note says which of the two happened.
+            val virglOn = runCatching { dev.auroxion.distros.data.Graphics.toggles(Ds.config(name)).virgl }
+                .getOrDefault(false)
+            if (virglOn && gfx.resolved != dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                val off = runCatching { dev.auroxion.distros.data.Graphics.setVirgl(name, false) }.getOrNull()
+                Journal.record(
+                    "Droidspaces VirGL switch for '$name'",
+                    if (off == null) 0 else 1,
+                    off ?: "turned off: a Wayland desktop must not inherit virpipe",
+                )
+                gfx = gfx.copy(
+                    why = gfx.why + ". Droidspaces' VirGL switch for this container " +
+                        (if (off == null) "is now off, so its next start carries no virpipe"
+                        else "is still on ($off); this session clears the variables itself"),
+                )
+            }
         }
 
         plan = planEnvFor(name, plan, gfx, prefs, diagVirpipe, virglPath)

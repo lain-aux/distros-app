@@ -1042,6 +1042,21 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
 
         val launcher = buildString {
             append("#!/bin/sh\n")
+            // The runtime dir has to exist, be the account's and be 0700 before the
+            // session starts: "XDG_RUNTIME_DIR is invalid or not set" followed by
+            // "Failed to create socket" is what a missing one looks like, and su -l
+            // does not make it (pam_systemd only does when it runs).
+            if (user != "root") {
+                append("mkdir -p ").append(runtime).append(" 2>/dev/null\n")
+                append("chown ").append(user).append(" ").append(runtime).append(" 2>/dev/null\n")
+                append("chmod 700 ").append(runtime).append(" 2>/dev/null\n")
+            }
+            // Nothing the container already carries decides this session's renderer:
+            // Droidspaces' enable_virgl leaves GALLIUM_DRIVER=virpipe in the container's
+            // own environment, and a Wayland desktop that inherits it dies with "lost
+            // connection to rendering server". Cleared, then this launch's own choice
+            // is set below.
+            append("unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE VTEST_SOCKET_NAME LIBGL_ALWAYS_SOFTWARE\n")
             append(envBlock)
             append("cd ").append(home).append(" 2>/dev/null\n")
             if (xwayland) {
