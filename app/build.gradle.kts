@@ -26,6 +26,20 @@ android {
         }
     }
 
+    signingConfigs {
+        // The key every build delivered so far is signed with, kept in the repo
+        // because a runner has to produce an APK that installs over the one on his
+        // phone. It is the standard Android debug key, its password is the
+        // well-known "android", and it is not a secret: what it buys is an upgrade
+        // that does not require uninstalling the app first.
+        create("shared") {
+            storeFile = rootProject.file("ci/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         debug {
             // Plain debug build: R8 needs more than one 120-second build window on
@@ -36,7 +50,15 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            // Signed with the key the delivered builds use, so the release APK
+            // installs over the debug one he already has, whether it was built here
+            // or on a runner. Nothing here is published to a store.
+            signingConfig = signingConfigs.getByName("shared")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "r8-debug.pro",
+                "proguard-release.pro",
+            )
         }
     }
 

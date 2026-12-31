@@ -14,3 +14,6 @@ export PATH="$JAVA_HOME/bin:$PATH"
 # there is a longer window.
 /tmp/toolchain/gradle-9.9.4/bin/gradle :app:assembleDebug --offline --console=plain "$@"
 ls -la app/build/outputs/apk/debug/app-debug.apk
+# The build's own APK stores the dex uncompressed and is about twice the size of
+# the one that ships. Pack it here so there is one artifact, not two numbers.
+bash package-small.sh

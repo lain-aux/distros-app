@@ -68,6 +68,11 @@ if [ "$LIBS" -lt 24 ]; then
   exit 1
 fi
 echo "fork in APK: $GOT (distros-9), $LIBS libraries beside it"
+# Two numbers, because the raw build's APK is the one that looks twice its size:
+# AGP stores the dex uncompressed, this script deflates it, and nothing else
+# changes. Saying both stops the packed file from looking like a different app.
+RAW=$(stat -c %s "$APK")
+echo "dex stored in the build's APK ($RAW bytes) and deflated in $OUT ($(stat -c %s "$OUT") bytes)"
 rm -rf "$TMP"
 ls -la "$OUT"
 sha256sum "$OUT" | cut -d' ' -f1
