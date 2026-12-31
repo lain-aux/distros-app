@@ -586,6 +586,20 @@ echo; echo "== vulkan in the container"; ls /usr/share/vulkan/icd.d 2>&1; comman
         Shell.su("$BIN --name='$name' run 'systemctl is-enabled $unit 2>&1; systemctl is-active $unit 2>&1; echo rc=\$?'", 20_000)
             .output.trim().replace("\n", " / ")
 
+    /**
+     * The command a unit runs, as the unit file writes it.
+     *
+     * Read so a container's own desktop unit is never started for a desktop it does
+     * not run: a leftover zygone-plasma.service whose startplasma-wayland is gone
+     * fails every fifteen seconds and feeds nothing but its own restart.
+     */
+    suspend fun unitExec(name: String, unit: String): String =
+        Shell.su(
+            "$BIN --name='$name' run 'systemctl show -p ExecStart --value $unit 2>/dev/null; " +
+                "grep -h \"^ExecStart\" /etc/systemd/system/$unit 2>/dev/null'",
+            25_000,
+        ).output.trim()
+
     /** What the unit itself says, and what it logged: the evidence a failed unit owes. */
     suspend fun unitStatus(name: String, unit: String): String =
         Shell.su("$BIN --name='$name' run 'systemctl status $unit --no-pager -l 2>&1 | head -n 30'", 30_000).output

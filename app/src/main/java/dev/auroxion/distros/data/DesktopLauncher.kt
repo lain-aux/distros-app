@@ -146,21 +146,47 @@ object DesktopLauncher {
     /**
      * The mutter devkit binary `gnome-shell --devkit` launches, or null.
      *
-     * The devkit is a separate binary (usually /usr/libexec/mutter-devkit) and a
-     * separate package on Debian and Ubuntu (mutter-dev-bin). Without it the shell
-     * exits with "Failed to launch devkit" and the path it looked for.
+     * The devkit is a separate binary and its path differs by distribution: Debian
+     * and Ubuntu install /usr/libexec/mutter-devkit, Arch installs the file
+     * /usr/lib/mutter-devkit itself (not a directory with the binary inside it),
+     * which is the path gnome-shell on his phone looked for and did not find.
      */
     suspend fun devkitPath(name: String): String? {
         val out = runCatching {
             Shell.su(
                 "${Ds.BIN} --name='$name' run 'for p in /usr/libexec/mutter-devkit " +
-                    "/usr/lib/mutter-devkit/mutter-devkit /usr/bin/mutter-devkit; do " +
-                    "[ -x ${'$'}p ] && { echo ${'$'}p; exit 0; }; done; command -v mutter-devkit 2>/dev/null'",
+                    "/usr/lib/mutter-devkit /usr/lib/mutter-devkit/mutter-devkit /usr/bin/mutter-devkit; do " +
+                    "[ -f ${'$'}p ] && [ -x ${'$'}p ] && { echo ${'$'}p; exit 0; }; done; " +
+                    "command -v mutter-devkit 2>/dev/null'",
                 25_000,
             ).output
         }.getOrDefault("")
         return out.lines().map { it.trim() }.firstOrNull { it.startsWith("/") }
     }
+
+    /**
+     * The package that carries the devkit on this container's distribution.
+     *
+     * Read from the container's own /etc/os-release, not guessed from its name.
+     * Alpine is the odd one: its `mutter` package is the one that carries
+     * /usr/libexec/mutter-devkit, so nothing separate is installed there.
+     */
+    suspend fun devkitPackage(name: String): String? {
+        val reading = runCatching { DesktopInstall.read(name) }.getOrNull() ?: return null
+        val f = reading.family
+        fun has(vararg words: String) = words.any { w -> f.split(' ', '=').any { it == w } }
+        return when {
+            has("debian", "ubuntu") -> "mutter-dev-bin"
+            has("arch") -> "mutter-devkit"
+            has("fedora") -> "mutter-devkit"
+            has("alpine") -> "mutter (on Alpine the devkit binary is in the mutter package itself)"
+            else -> null
+        }
+    }
+
+    /** The binary a desktop id names, from the recipes: "gnome" -> "gnome-shell". */
+    fun recipeBinary(id: String): String? =
+        RECIPES.firstOrNull { it.id == id }?.path?.substringAfterLast('/')
 
     suspend fun units(name: String): List<String> =
         Shell.su("${Ds.BIN} --name='$name' run 'ls /etc/systemd/system/zygone-* 2>/dev/null'", 25_000)

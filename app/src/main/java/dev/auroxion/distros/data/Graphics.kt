@@ -339,9 +339,14 @@ object Graphics {
         // to pixman and the compositor asserts on a non-GLES2 renderer.
         // The driver variables only. wlroots' own renderer selection is not set here:
         // it belongs to the software mode, and only for desktops that use wlroots.
+        // VTEST_SOCKET_NAME is the one that names the socket. Without it virpipe
+        // looks at Mesa's default, /tmp/.virgl_test, while the bridge puts the
+        // socket at the bind mount, and the compositor falls back with nothing
+        // said. Zygone's own script sets the same variable for its X11 path.
         Mode.VirGL -> listOf(
             "GALLIUM_DRIVER" to "virpipe",
             "MESA_LOADER_DRIVER_OVERRIDE" to "virpipe",
+            "VTEST_SOCKET_NAME" to VIRGL_GUEST_SOCKET,
         )
         // Droidspaces' own Turnip steps name these two.
         Mode.Turnip -> listOf(

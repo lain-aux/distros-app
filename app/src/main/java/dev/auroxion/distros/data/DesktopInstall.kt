@@ -101,9 +101,9 @@ object DesktopInstall {
         return when {
             has("arch") -> Plan(
                 "Arch", "pacman",
-                listOf("gnome-shell", "gnome-session", "gnome-control-center", "gnome-terminal", "xdg-desktop-portal-gnome"),
+                listOf("gnome-shell", "gnome-session", "gnome-control-center", "gnome-terminal", "xdg-desktop-portal-gnome", "mutter-devkit"),
                 "",
-                "Arch's gnome-shell pulls mutter and the rest of the shell; gnome-session gives it a session, the portal its file dialogs and gnome-terminal a terminal to open.",
+                "Arch's gnome-shell pulls mutter and the rest of the shell; gnome-session gives it a session, the portal its file dialogs and gnome-terminal a terminal to open. mutter-devkit is here because GNOME 49's nested shell is the devkit and Arch ships it as its own package, installing the binary at /usr/lib/mutter-devkit.",
                 "archlinux.org",
             )
             has("debian", "ubuntu") -> Plan(
@@ -115,16 +115,16 @@ object DesktopInstall {
             )
             has("fedora") -> Plan(
                 "Fedora", "dnf",
-                listOf("gnome-shell", "gnome-session", "gnome-control-center", "gnome-terminal", "xdg-desktop-portal-gnome"),
+                listOf("gnome-shell", "gnome-session", "gnome-control-center", "gnome-terminal", "xdg-desktop-portal-gnome", "mutter-devkit"),
                 "",
-                "Fedora's gnome-shell with gnome-session.",
+                "Fedora's gnome-shell with gnome-session, plus mutter-devkit for the nested shell.",
                 "dl.fedoraproject.org",
             )
             has("alpine") -> Plan(
                 "Alpine", "apk",
                 listOf("gnome-shell", "gnome-session", "gnome-terminal"),
                 "",
-                "Alpine carries gnome-shell in community, so that repository has to be enabled by the image itself.",
+                "Alpine carries gnome-shell in community, so that repository has to be enabled by the image itself. On Alpine the devkit binary (/usr/libexec/mutter-devkit) is inside the mutter package, which gnome-shell already pulls in, so no separate package is listed here.",
                 "dl-cdn.alpinelinux.org",
             )
             else -> null

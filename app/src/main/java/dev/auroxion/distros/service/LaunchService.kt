@@ -941,6 +941,29 @@ class LaunchService : Service() {
         var useUnit = plan.command == null && units.isNotEmpty()
         if (useUnit) {
             val unit = units.first().substringAfterLast('/')
+            // A unit is only this launch's business when it runs the desktop being
+            // launched. A leftover zygone-plasma.service with startplasma-wayland
+            // missing, enabled and failing every fifteen seconds, is not.
+            val unitExec = runCatching { Ds.unitExec(name, unit) }.getOrDefault("")
+            // What he picked, not only what was detected: the point is to catch a
+            // unit for a different desktop even when detection found nothing.
+            val pickedId = desktopOverride ?: dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_id_$name")
+            val wanted = plan.command?.substringAfterLast('/')
+                ?: pickedId?.let { DesktopLauncher.recipeBinary(it) }
+            val foreign = unitExec.isNotBlank() && wanted != null && !unitExec.contains(wanted)
+            if (foreign) {
+                Journal.record(
+                    "container desktop unit '$unit' in '$name'",
+                    1,
+                    "not started: it runs something else. ExecStart says: " + unitExec.lines().first().trim(),
+                )
+                unitNote = (unitNote + " The container has its own $unit, and it was not started because it does not run " +
+                    "this desktop: it runs " + unitExec.lines().first().trim() + ".").trim()
+                useUnit = false
+            }
+        }
+        if (useUnit) {
+            val unit = units.first().substringAfterLast('/')
             val enabled = runCatching { Ds.unitEnabled(name, unit) }.getOrDefault(false)
             val active = runCatching { Ds.unitActive(name, unit) }.getOrDefault(false)
             // The start is logged with its own exit code and words: "enable --now" that
@@ -1239,15 +1262,22 @@ class LaunchService : Service() {
                     Journal.record(
                         "mutter devkit in '$name'",
                         if (devkit != null) 0 else 1,
-                        devkit ?: "no mutter-devkit found; Debian and Ubuntu provide it in mutter-dev-bin",
+                        devkit ?: "no mutter-devkit binary in the container",
                     )
                     if (devkit == null) {
-                        desktopNote = listOf(
-                            desktopNote,
-                            "This shell's nested mode is the mutter devkit, and the devkit binary is not in the container " +
-                                "(looked for /usr/libexec/mutter-devkit, /usr/lib/mutter-devkit/mutter-devkit, mutter-devkit on PATH). " +
-                                "On Debian and Ubuntu it is the mutter-dev-bin package.",
-                        ).filter { it.isNotBlank() }.joinToString(" ")
+                        // Not a warning to log and step past. gnome-shell --devkit with
+                        // no devkit runs a shell that never makes a window, and says so
+                        // only in a libmutter warning inside the session bus: the launch
+                        // looks like a desktop that started and drew nothing.
+                        val pkg = runCatching { DesktopLauncher.devkitPackage(name) }.getOrNull()
+                        val why = "GNOME's nested shell on this image is the mutter devkit, and the devkit binary is not " +
+                            "in the container. gnome-shell looked for /usr/lib/mutter-devkit; the app looked for " +
+                            "/usr/libexec/mutter-devkit, /usr/lib/mutter-devkit, /usr/lib/mutter-devkit/mutter-devkit, " +
+                            "/usr/bin/mutter-devkit and mutter-devkit on PATH, and found none of them. " +
+                            (if (pkg != null) "Install $pkg and launch again."
+                            else "This image's family is not one the app knows a devkit package for, so the package has to be found by hand: the shell needs the file at /usr/lib/mutter-devkit.")
+                        Journal.record("mutter devkit missing in '$name'", 1, why)
+                        return DesktopOutcome(desktopNote, failure = why)
                     }
                 }
                 val started = DesktopLauncher.start(name, plan, graphics, sandbox)
