@@ -11,6 +11,9 @@ build/
 local.properties
 *.jks
 *.keystore
+# except the build key: it is the standard Android debug key, and a runner has to
+# sign with the same one or its APK will not install over the app on his phone.
+!ci/debug.keystore
 *.p12
 .env
 
