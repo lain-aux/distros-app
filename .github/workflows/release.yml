@@ -41,6 +41,18 @@ jobs:
           ls -l app/build/outputs/apk/release/
           for f in app/build/outputs/apk/release/*.apk; do echo "$f $(stat -c %s "$f") bytes"; unzip -l "$f" | tail -1; done
 
+      # Verified here, before anything is published: hashing the file only proves
+      # which bytes were uploaded, and a v2 signature whose digest does not match is
+      # an APK the phone refuses to install ("SHA-256 digest of contents did not
+      # verify"). apksigner is the tool Android's own installer logic follows.
+      - name: Verify the signature before upload
+        run: |
+          set -x
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          for f in app/build/outputs/apk/release/*.apk; do
+            "$APKSIGNER" verify --verbose --print-certs "$f"
+          done
+
       - uses: actions/upload-artifact@v4
         with:
           name: app-release

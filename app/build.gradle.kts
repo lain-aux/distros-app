@@ -37,6 +37,14 @@ android {
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+            // v1 as well as v2. AGP leaves v1 off when minSdk >= 24, which makes the
+            // APK v2-only; a v2-only APK is what a phone rejected with "SHA-256 digest
+            // of contents did not verify" after its download or installer had changed
+            // the file, because there is no second scheme to fall back to. A v1
+            // signature hashes each entry's uncompressed content, so it survives a
+            // re-compressing installer. Both cost a few hundred kilobytes.
+            enableV1Signing = true
+            enableV2Signing = true
         }
     }
 
