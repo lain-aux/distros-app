@@ -520,15 +520,12 @@ echo; echo "== vulkan in the container"; ls /usr/share/vulkan/icd.d 2>&1; comman
         show?.running.orEmpty().forEach { c ->
             val answer = Shell.su("$BIN --name='${c.name}' run '$GUEST_PROBE'", 30_000).output
             val socket = answer.contains("socket=yes")
-            val held = answer.contains("holder=yes")
             val session = answer.contains("session=yes")
-            // Connected means the socket is there and something in the container is
-            // using it: either a process holds it open, or a session process is up.
-            // The holder check on its own is not dependable in every network
-            // namespace (see desktopProcessRunning), and a desktop the process list
-            // cannot name is a desktop the probe keeps getting wrong, so the second
-            // signal is what answers when the first one cannot see.
-            val connected = socket && (held || session)
+            // Connected means the socket is there and a session process is up in the
+            // container. That is the one signal the container can actually answer:
+            // the holder check is gone, because a socket inode inside the container's
+            // network namespace never matches the host's table.
+            val connected = socket && session
             guests[c.name] = if (zygoneRunning) connected else false
             sessions[c.name] = session
         }
@@ -538,17 +535,19 @@ echo; echo "== vulkan in the container"; ls /usr/share/vulkan/icd.d 2>&1; comman
     /**
      * The guest probe, as one script inside one container entry.
      *
-     * socket=yes when the bind carried zygone's socket in; holder=yes when a
-     * process there holds it open (read from /proc/net/unix, because a socket's
-     * fd number is its sockfs inode, not the file's); session=yes when a session
-     * process is in its own process list, which is the second signal a network
-     * namespace can hide from the first.
+     * socket=yes when the bind carried zygone's socket in; session=yes when a
+     * session process is in the container's own process list.
+     *
+     * There used to be a third answer, holder=yes, read from /proc/net/unix. It is
+     * gone: the container runs in its own network namespace, so the socket's inode
+     * there is not the inode the host's table lists, and the check answered "no" in
+     * every dump whether a desktop was running or not. A signal that is always the
+     * same answer is noise, and it made a wrong-desktop launch look like a socket
+     * problem. zygone's own answer is the honest one for "is a desktop shown".
      */
     private val GUEST_PROBE = "s=\$(test -S /run/zygone/wayland-0 && echo yes || echo no); " +
-        "i=\$(grep \" /run/zygone/wayland-0\" /proc/net/unix 2>/dev/null | head -n 1 | awk \"{print \\$7}\"); " +
-        "h=no; if [ -n \"\$i\" ] && ls -l /proc/[0-9]*/fd/* 2>/dev/null | grep -q \"socket:[\$i]\"; then h=yes; fi; " +
         "p=no; if (ps -A -o comm= 2>/dev/null || ps -ef 2>/dev/null) | grep -Eq \"^(phoc|phosh|gnome-shell|plasmashell|kwin_wayland|xfce4-session|sway|labwc|cage|weston|Xwayland|ztmetro)\"; then p=yes; fi; " +
-        "echo \"socket=\$s holder=\$h session=\$p\""
+        "echo \"socket=\$s session=\$p\""
 
     /**
      * Whether systemd is the init in this container.
@@ -618,6 +617,17 @@ echo; echo "== vulkan in the container"; ls /usr/share/vulkan/icd.d 2>&1; comman
         )
 
     /**
+     * Stops a unit that belongs to another desktop.
+     *
+     * `stop`, never `disable`: the unit is the container owner's, and stopping it is
+     * what keeps a stale zygone-plasma.service from holding the socket this launch
+     * is about to use. It stays enabled, so the card says so and the way to stop it
+     * coming back is one command the user can run himself.
+     */
+    suspend fun stopUnit(name: String, unit: String): ShellResult =
+        Shell.su("$BIN --name='$name' run 'systemctl stop $unit 2>&1'", 60_000)
+
+    /**
      * The guest flag for one container, from the same script live() runs, so the
      * two can never answer differently.
      */
@@ -625,10 +635,10 @@ echo; echo "== vulkan in the container"; ls /usr/share/vulkan/icd.d 2>&1; comman
         if (!daemonRunning) return false
         val answer = Shell.su("$BIN --name='$name' run '$GUEST_PROBE'", 30_000).output
         if (answer.isBlank()) return null
-        // The socket is there and something is using it: held open, or a session
-        // process that is up. See live().
-        return answer.contains("socket=yes") &&
-            (answer.contains("holder=yes") || answer.contains("session=yes"))
+        // The socket is there and a session process is up. See live(): the holder
+        // check was dropped because it cannot see across the container's network
+        // namespace and answered "no" in every dump.
+        return answer.contains("socket=yes") && answer.contains("session=yes")
     }
 
     /** Whether a desktop process is up in there, connected to zygone or not. */

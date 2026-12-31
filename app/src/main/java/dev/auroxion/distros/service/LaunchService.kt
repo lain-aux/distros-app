@@ -1036,7 +1036,37 @@ class LaunchService : Service() {
         // its presence: enabled, active, or neither. Started when it is not running,
         // and when it will not run the app falls back to the session it knows how
         // to start rather than waiting on a socket nothing will connect.
-        var useUnit = plan.command == null && units.isNotEmpty()
+        // Only the plan that actually is the image's unit may be served by a unit. A
+        // desktop that was picked or detected is started directly, whatever units the
+        // image ships: an active zygone-plasma.service from an earlier experiment is
+        // not this launch's answer, and this launch will not wait on it.
+        var useUnit = plan.command == null && units.isNotEmpty() && plan.foundBy == "the image's zygone unit"
+        if (units.isNotEmpty() && !useUnit) {
+            // A stale unit for another desktop is stopped before the session starts,
+            // because an active one holds the socket this launch needs. Stopped, not
+            // disabled: it is his container, and the card says how to stop it for good.
+            val stale = units.first().substringAfterLast('/')
+            val staleExec = runCatching { Ds.unitExec(name, stale) }.getOrDefault("")
+            val wantedBinary = plan.command?.substringAfterLast('/')
+            val otherDesktop = wantedBinary != null && staleExec.isNotBlank() && !staleExec.contains(wantedBinary)
+            val staleActive = runCatching { Ds.unitActive(name, stale) }.getOrDefault(false)
+            if (otherDesktop && staleActive) {
+                val stop = runCatching { Ds.stopUnit(name, stale) }.getOrNull()
+                val stopped = stop?.ok == true
+                Journal.record(
+                    "stale desktop unit '$stale' in '$name'",
+                    if (stopped) 0 else 1,
+                    "it runs " + staleExec.lines().firstOrNull().orEmpty().trim() +
+                        ", which is not the desktop this launch starts; systemctl stop -> rc=${stop?.code ?: -1} " +
+                        stop?.output.orEmpty().take(200),
+                )
+                unitNote = (unitNote + " The container was running its own $stale (" +
+                    staleExec.lines().firstOrNull().orEmpty().trim() + "), which is a different desktop, so it was " +
+                    (if (stopped) "stopped before this launch started its own session. It is still enabled: "
+                    else "not stopped, and it may hold the socket: ") +
+                    "`systemctl disable --now $stale` inside $name stops it for good.").trim()
+            }
+        }
         if (useUnit) {
             val unit = units.first().substringAfterLast('/')
             // A unit is only this launch's business when it runs the desktop being
@@ -1127,9 +1157,19 @@ class LaunchService : Service() {
             if (activeAfter) {
                 Registry.launch(LaunchState(name, LaunchStage.Desktop, "The container's unit is active: $unit, waiting for it to take the socket"))
                 notify(buildNotification(name, "Waiting for $unit to take the socket", showActions = false))
+                // Two honest signals: a session process in the container, or zygone
+                // itself handing the screen over (its own "showing the guest" count,
+                // which has no side effect, unlike asking it to show). The socket
+                // holder check is not one of them: it cannot see across the network
+                // namespace and said "no" in every dump.
+                val shownBefore = runCatching { dev.auroxion.distros.data.Zygone.shownCount() }.getOrDefault(0)
                 val startedAt = System.currentTimeMillis()
                 while (System.currentTimeMillis() - startedAt < UNIT_PROOF_MS) {
                     if (runCatching { Ds.guestLive(name, true) }.getOrDefault(false) == true) { unitHolds = true; break }
+                    if (runCatching { dev.auroxion.distros.data.Zygone.shownCount() }.getOrDefault(0) > shownBefore) {
+                        unitHolds = true
+                        break
+                    }
                     delay(1_000)
                 }
             }
@@ -1178,7 +1218,8 @@ class LaunchService : Service() {
                 desktopNote = (desktopNote + " " + "The image's own unit $unit " +
                     (if (activeAfter && !kwinAlive) "reports active but its compositor is gone: kwin_wayland exited" +
                         (if (kwinLines.isNotBlank()) " (its last lines: $kwinLines)" else " (its journal has no kwin lines)")
-                    else if (activeAfter) "reports active but nothing in the container holds zygone's socket" else "would not run") +
+                    else if (activeAfter) "reports active but nothing in the container is running a session and zygone " +
+                        "never showed its guest" else "would not run") +
                     " (enabled=$enabledAfter, active=$activeAfter), so the app started the session itself. " +
                     "Its own status and journal are in the launch journal.").trim()
                 plan = resolveDesktop(name, prefs, desktopOverride, emptyList()).plan
@@ -1215,13 +1256,22 @@ class LaunchService : Service() {
                 val anland = runCatching {
                     Ds.show()?.running?.firstOrNull { it.name == name }?.anlandSock
                 }.getOrNull()
+                // A desktop that was picked and is not installed says so in its own
+                // words: that is a different fault from "this image has no desktop",
+                // and it is the one the user can fix by installing the desktop or
+                // picking another.
+                val pickedGone = plan.foundBy.startsWith("the desktop picked")
                 DesktopSupport.markMissing(
                     name,
-                    "no desktop found in $name. It was looked for on PATH and at " +
+                    if (pickedGone) plan.foundBy + ". The binaries were looked for on PATH and at " +
+                        DesktopLauncher.LOOKED_FOR.joinToString(", ") + ", and none of them is there. " +
+                        "Install the desktop in $name, or pick one this container has."
+                    else "no desktop found in $name. It was looked for on PATH and at " +
                         DesktopLauncher.LOOKED_FOR.joinToString(", ") + ", and none of them is there.",
                 )
                 val imageScript = runCatching { DesktopLauncher.desktopCommand(name) }.getOrNull()
-                desktopNote = "no desktop found in $name. It was looked for on PATH and at " +
+                desktopNote = (if (pickedGone) plan.foundBy + ". " else "no desktop found in $name. ") +
+                    "It was looked for on PATH and at " +
                     DesktopLauncher.LOOKED_FOR.joinToString(", ") + ", and none of them is there." +
                     (if (imageScript != null)
                         " The image ships its own $imageScript; the app no longer runs a script to start the desktop, so this one has to be named by hand."
@@ -1638,10 +1688,20 @@ class LaunchService : Service() {
             )
             return DesktopPick(DesktopLauncher.Plan(null, overrideUser, "waiting for a choice"), ask = true)
         }
+        // The desktop that was picked or detected comes first, and a unit only when
+        // there is no such desktop. This order was the bug that turned a GNOME launch
+        // into a fifteen-second wait on zygone-plasma.service: with any zygone-* unit
+        // in the image, the unit branch won, the plan carried no command, and the
+        // launch adopted a desktop for a different desktop that nobody asked for.
         val plan = when {
             overrideCommand != null -> DesktopLauncher.Plan(overrideCommand, overrideUser, "your setting")
-            units.isNotEmpty() -> DesktopLauncher.Plan(null, overrideUser, "the image's zygone unit")
             picked != null -> picked.plan
+            wanted != null || stored != null -> DesktopLauncher.Plan(
+                null,
+                overrideUser,
+                "the desktop picked for this container (" + (wanted ?: stored) + ") is not installed in it",
+            )
+            units.isNotEmpty() -> DesktopLauncher.Plan(null, overrideUser, "the image's zygone unit")
             else -> DesktopLauncher.Plan(null, overrideUser, "nothing found")
         }
         return DesktopPick(plan, override = overrideCommand)
