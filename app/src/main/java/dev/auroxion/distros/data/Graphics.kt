@@ -118,7 +118,17 @@ object Graphics {
      * use and the phone may not have.
      */
     val VIRGL_HOST_SOCKET: String = VirglServer.SOCKET
-    const val VIRGL_GUEST_SOCKET = "/tmp/.virgl_test"
+    /**
+     * Where the socket is once the host directory is mounted into the container.
+     *
+     * The app listens on /data/local/tmp/distros-virgl/.virgl_test and binds that
+     * directory to /var/lib/distros-virgl, so inside the container the socket is this
+     * path. Droidspaces' own VirGL bridge looks under the Termux prefix instead,
+     * which is not where anything of ours listens; the desktop and the diagnostic
+     * both use this constant so there is one answer.
+     */
+    const val VIRGL_GUEST_SOCKET_SHARED = "/var/lib/distros-virgl/.virgl_test"
+    const val VIRGL_GUEST_SOCKET = VIRGL_GUEST_SOCKET_SHARED
 
     fun of(value: String?): Mode = Mode.entries.firstOrNull { it.id == value } ?: Mode.Auto
 

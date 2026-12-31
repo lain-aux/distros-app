@@ -1,0 +1,48 @@
+name: release
+
+# The release APK is built here rather than on a laptop: R8 needs more memory than
+# the small machine has, and a runner has it. Nothing is pushed to main; this runs
+# on a working branch, and the APK comes from the run's own artifact.
+on:
+  push:
+    branches: [release-ci]
+  workflow_dispatch:
+
+jobs:
+  release-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK platform 37
+        run: |
+          set -x
+          SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-37.1" "build-tools;37.0.0" "platform-tools"
+          "$SDKMANAGER" --list_installed | sed -n '1,40p'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.4'
+
+      # A cap, not a removal: shrinking and optimisation stay on (r8-debug.pro and
+      # proguard-release.pro carry the keep rules), only the heap is bounded.
+      - name: Build release APK
+        run: gradle :app:assembleRelease --no-daemon --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g"
+
+      - name: Sizes
+        run: |
+          ls -l app/build/outputs/apk/release/
+          for f in app/build/outputs/apk/release/*.apk; do echo "$f $(stat -c %s "$f") bytes"; unzip -l "$f" | tail -1; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

@@ -740,10 +740,16 @@ class LaunchService : Service() {
                         !Ds.isRunning(name) -> "The container stopped before a desktop appeared."
                         // Every desktop this app starts now writes the same pid
                         // file, so one check covers all of them.
-                        seconds >= 6 && seconds % 6 == 0L &&
+                        // From the first seconds: a compositor that rejects its own
+                        // command line is gone in six, and waiting ninety to say "no
+                        // desktop appeared" hides the one line that explains it.
+                        seconds >= 2 &&
                             !runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true) ->
-                            "The desktop exited (" + (runCatching { DesktopLauncher.exitStatus(name) }.getOrNull()
-                                ?: "no exit status was written") + "): " + DesktopLauncher.deathReason(name)
+                            "The compositor exited after ${seconds}s (" + (runCatching { DesktopLauncher.exitStatus(name) }.getOrNull()
+                                ?: "no exit status was written") + "): " + DesktopLauncher.deathReason(name) +
+                                runCatching { DesktopLauncher.logTail(name, 8) }.getOrNull()?.let { tail ->
+                                    if (tail.isBlank()) "" else " Its own last lines: " + tail.lines().takeLast(6).joinToString(" ")
+                                }.orEmpty()
                         else -> ""
                     }
                     if (ended.isNotEmpty()) break
@@ -1227,6 +1233,22 @@ class LaunchService : Service() {
                     // like a new problem. So a failed install stops the launch here.
                     if (lib.failed) return DesktopOutcome("", failure = lib.note)
                     desktopNote = listOf(desktopNote, lib.note).filter { it.isNotBlank() }.joinToString(" ")
+                }
+                if (plan.args.contains("--devkit")) {
+                    val devkit = runCatching { DesktopLauncher.devkitPath(name) }.getOrNull()
+                    Journal.record(
+                        "mutter devkit in '$name'",
+                        if (devkit != null) 0 else 1,
+                        devkit ?: "no mutter-devkit found; Debian and Ubuntu provide it in mutter-dev-bin",
+                    )
+                    if (devkit == null) {
+                        desktopNote = listOf(
+                            desktopNote,
+                            "This shell's nested mode is the mutter devkit, and the devkit binary is not in the container " +
+                                "(looked for /usr/libexec/mutter-devkit, /usr/lib/mutter-devkit/mutter-devkit, mutter-devkit on PATH). " +
+                                "On Debian and Ubuntu it is the mutter-dev-bin package.",
+                        ).filter { it.isNotBlank() }.joinToString(" ")
+                    }
                 }
                 val started = DesktopLauncher.start(name, plan, graphics, sandbox)
                 if (!started.ok) {

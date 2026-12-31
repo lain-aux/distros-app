@@ -27,6 +27,32 @@ object DesktopInstall {
         val mirrorHost: String,
     )
 
+    /**
+     * Which of a plan's packages the image already carries.
+     *
+     * The question the card has to answer is not "which packages" but "will this
+     * download anything", because a container in the host's network namespace has no
+     * network of its own. Each family's own database is asked; a package whose name
+     * the database does not know is simply not in the list.
+     */
+    suspend fun present(name: String, plan: Plan): List<String> {
+        if (plan.packages.isEmpty()) return emptyList()
+        val test = when (plan.manager) {
+            "apt" -> "dpkg -s"
+            "pacman" -> "pacman -Q"
+            "dnf" -> "rpm -q"
+            "apk" -> "apk info -e"
+            else -> return emptyList()
+        }
+        val names = plan.packages.joinToString(" ")
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'for p in $names; do $test ${'$'}p >/dev/null 2>&1 && echo ${'$'}p; done'",
+            30_000,
+        ).output
+        val found = out.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        return plan.packages.filter { pkg -> found.any { it == pkg || it.startsWith("$pkg-") } }
+    }
+
     /** What the container says about itself. Its own file, not its name. */
     suspend fun read(name: String): Reading {
         val out = Shell.su("${Ds.BIN} --name='$name' run 'cat /etc/os-release 2>/dev/null'", 25_000).output
@@ -63,10 +89,11 @@ object DesktopInstall {
      * GNOME, for a phone-sized screen.
      *
      * The session binary is gnome-shell, and GNOME's own way to run a shell in a
-     * window is `gnome-shell --nested --wayland` inside a session bus, which is
-     * exactly the shape this app launches a desktop in. The packages are the shell
-     * and the session pieces it needs; the compositor is mutter, which comes with
-     * gnome-shell.
+     * window is a nested one inside a session bus, which is exactly the shape this
+     * app launches a desktop in. Which argument does that depends on the build:
+     * GNOME 49 removed --nested with the X11 backend and replaced it with --devkit,
+     * which launches the separate mutter-devkit binary (Debian and Ubuntu ship it in
+     * mutter-dev-bin). The app reads gnome-shell's own --help and uses what it finds.
      */
     fun gnomePlan(reading: Reading): Plan? {
         val f = reading.family
@@ -81,9 +108,9 @@ object DesktopInstall {
             )
             has("debian", "ubuntu") -> Plan(
                 "Debian", "apt",
-                listOf("gnome-shell", "gnome-session", "gnome-control-center", "gnome-terminal", "xdg-desktop-portal-gnome"),
+                listOf("gnome-shell", "gnome-session", "gnome-control-center", "gnome-terminal", "xdg-desktop-portal-gnome", "mutter-dev-bin"),
                 "",
-                "Debian trixie's gnome-shell with gnome-session; the shell binary is what the app starts, nested.",
+                "Debian trixie's gnome-shell with gnome-session; the shell binary is what the app starts, nested. mutter-dev-bin is here because GNOME 49's nested shell is the devkit, and that binary is a separate package on Debian and Ubuntu.",
                 "deb.debian.org",
             )
             has("fedora") -> Plan(

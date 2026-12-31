@@ -73,10 +73,12 @@ object DesktopLauncher {
             env = mapOf("QT_QPA_PLATFORM" to "wayland")),
         Recipe("xfce", "/usr/bin/startxfce4", "XFCE", false),
         Recipe("phosh", "/usr/bin/phosh-session", "Phosh", true, wlroots = true),
-        // GNOME, started the way GNOME documents a shell in a window:
-        // `gnome-shell --nested --wayland`, inside the session bus the launcher
-        // already provides. mutter is not wlroots, so none of the WLR_ variables
-        // mean anything to it.
+        // GNOME, started the way GNOME documents a shell in a window, inside the
+        // session bus the launcher already provides. The argument is not fixed:
+        // GNOME 49 removed --nested and replaced it with --devkit, so the recipe's
+        // value here is only what an older build would take. gnomeArgs asks the
+        // binary's own --help and the answer it gets is what runs. mutter is not
+        // wlroots, so none of the WLR_ variables mean anything to it.
         Recipe("gnome", "/usr/bin/gnome-shell", "GNOME", true,
             args = "--nested --wayland",
             env = mapOf("XDG_CURRENT_DESKTOP" to "GNOME", "XDG_SESSION_TYPE" to "wayland")),
@@ -100,7 +102,7 @@ object DesktopLauncher {
     /** Where a session binary may live. Images put their own in /usr/local/bin, which
      * is not always on the PATH of a non-login run, so each recipe is looked for in
      * all three rather than at one hardcoded path. */
-    private val BIN_DIRS = listOf("/usr/local/bin", "/usr/bin", "/bin")
+    private val BIN_DIRS = listOf("/usr/local/bin", "/usr/bin", "/usr/sbin", "/sbin", "/bin")
 
     /** Scripts an image ships for itself, tried after the desktops above. */
     /**
@@ -111,6 +113,54 @@ object DesktopLauncher {
      * wrapper is a desktop.
      */
     private val SCRIPTS = emptyList<String>()
+
+    /**
+     * What this image's GNOME shell accepts.
+     *
+     * `--nested` selects mutter's nested backend, which is the only way mutter takes
+     * a display from an existing Wayland socket instead of DRM. It is compiled in, so
+     * the binary is asked rather than assumed: with it, the shell runs nested; without
+     * it, the argument string is empty and the launch note says this image cannot nest.
+     */
+    suspend fun gnomeArgs(name: String, shellPath: String): String {
+        val help = runCatching {
+            Shell.su("${Ds.BIN} --name='$name' run '$shellPath --help 2>&1 | head -n 80'", 25_000).output
+        }.getOrDefault("")
+        Journal.record("gnome-shell --help in '$name'", if (help.isBlank()) 1 else 0, help.take(1200))
+        // GNOME 49 removed --nested with the X11 backend and replaced it with the
+        // devkit; older builds have --nested and no devkit. Read the binary's own
+        // help instead of betting on a version number.
+        return when {
+            // gjs.guide, GNOME's own extension docs, gives both spellings:
+            // 49 and later `gnome-shell --devkit --wayland`, 48 and earlier
+            // `gnome-shell --nested --wayland`.
+            help.contains("--devkit") -> "--devkit --wayland"
+            help.contains("--nested") -> "--nested --wayland"
+            else -> ""
+        }
+    }
+
+    /** What the nested-shell argument is on this image, or "" when it offers none. */
+    suspend fun gnomeNestedArgs(name: String, shellPath: String): String = gnomeArgs(name, shellPath)
+
+    /**
+     * The mutter devkit binary `gnome-shell --devkit` launches, or null.
+     *
+     * The devkit is a separate binary (usually /usr/libexec/mutter-devkit) and a
+     * separate package on Debian and Ubuntu (mutter-dev-bin). Without it the shell
+     * exits with "Failed to launch devkit" and the path it looked for.
+     */
+    suspend fun devkitPath(name: String): String? {
+        val out = runCatching {
+            Shell.su(
+                "${Ds.BIN} --name='$name' run 'for p in /usr/libexec/mutter-devkit " +
+                    "/usr/lib/mutter-devkit/mutter-devkit /usr/bin/mutter-devkit; do " +
+                    "[ -x ${'$'}p ] && { echo ${'$'}p; exit 0; }; done; command -v mutter-devkit 2>/dev/null'",
+                25_000,
+            ).output
+        }.getOrDefault("")
+        return out.lines().map { it.trim() }.firstOrNull { it.startsWith("/") }
+    }
 
     suspend fun units(name: String): List<String> =
         Shell.su("${Ds.BIN} --name='$name' run 'ls /etc/systemd/system/zygone-* 2>/dev/null'", 25_000)
@@ -202,7 +252,10 @@ object DesktopLauncher {
                         user = user,
                         foundBy = "the image's ${recipe.label}, $path",
                         label = recipe.label,
-                        args = recipe.args,
+                        // GNOME's nested flag is a build option, not a promise: on a
+                        // Debian image gnome-shell answers "Unknown option --nested"
+                        // and exits in six seconds. So this binary is asked.
+                        args = if (recipe.id == "gnome") gnomeArgs(name, path) else recipe.args,
                         env = recipe.env,
                         wlroots = recipe.wlroots,
                         needsGles2 = recipe.needsGles2,

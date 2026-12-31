@@ -45,6 +45,9 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
     var kdePlan by remember(name) { mutableStateOf<DesktopInstall.Plan?>(null) }
     var plasmaPlan by remember(name) { mutableStateOf<DesktopInstall.Plan?>(null) }
     var reading by remember(name) { mutableStateOf<DesktopInstall.Reading?>(null) }
+    // Which of the plan's packages the image already carries: the card has to say
+    // whether this downloads anything, because the container may have no network.
+    var present by remember(name) { mutableStateOf<List<String>>(emptyList()) }
     var asking by remember(name) { mutableStateOf(false) }
 
     // The plan is read when the offer is shown, not when it is installed, so the
@@ -56,6 +59,7 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
             plan = r?.let { DesktopInstall.plan(it) }
             kdePlan = r?.let { DesktopInstall.kdePlan(it) }
             plasmaPlan = r?.let { DesktopInstall.plasmaPlan(it) }
+            plan?.let { p -> present = runCatching { DesktopInstall.present(name, p) }.getOrDefault(emptyList()) }
         }
     }
 
@@ -110,7 +114,17 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "It is run inside $name by its own package manager, after checking the container can reach the network. Nothing else in the container is changed.",
+                            buildString {
+                                val total = known.packages.size
+                                val have = present.size
+                                val need = total - have
+                                when {
+                                    need <= 0 -> append("All $total packages are already in the image, so this installs nothing and downloads nothing. Only the desktop's own setup files are written.")
+                                    have == 0 -> append("None of the $total packages are in the image: all of them are downloaded from ${known.mirrorHost} over the network, so $name needs a working network before this can run.")
+                                    else -> append("$have of the $total packages are already in the image; the other $need are downloaded from ${known.mirrorHost} over the network.")
+                                }
+                                append(" It is run inside $name by its own package manager, after checking the container can reach the network. Nothing else in the container is changed.")
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
