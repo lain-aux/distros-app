@@ -284,6 +284,13 @@ object Graphics {
      * nothing means llvmpipe, said out loud, because virpipe with no socket is a
      * compositor that dies with "lost connection to rendering server".
      */
+    /** The compositor's own words when it could not use the rendering server. */
+    fun looksLikeRenderFailure(log: String): Boolean =
+        log.contains("lost connection to rendering server", ignoreCase = true) ||
+            log.contains("Failed to create surfaceless", ignoreCase = true) ||
+            log.contains("failed to create renderer", ignoreCase = true) ||
+            log.contains("no GPU", ignoreCase = true)
+
     fun forWayland(r: Resolution, virglSocket: String?): Resolution {
         if (virglSocket != null) {
             return Resolution(

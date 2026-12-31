@@ -1364,17 +1364,55 @@ class LaunchService : Service() {
                         return DesktopOutcome(desktopNote, failure = why)
                     }
                 }
-                val started = DesktopLauncher.start(name, plan, gfx, sandbox)
+                var started = DesktopLauncher.start(name, plan, gfx, sandbox)
                 if (!started.ok) {
                     desktopNote = "Starting the desktop inside the container failed: ${started.output.take(200)}"
                 } else {
                     // Two samples, not one: a session that dies at five
                     // seconds is not "still running".
                     delay(3_000)
-                    val aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                    var aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
                     delay(3_000)
-                    val alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
-                    val desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
+                    var alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                    var desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
+                    // VirGL first, and if the compositor says the rendering server went
+                    // away, this launch does what he had to do by hand: it starts again
+                    // on the CPU, once, with no VTEST variables at all. mutter on this
+                    // phone cannot talk to that server, and which renderer worked is a
+                    // fact the app can establish for itself instead of a guess.
+                    var rendererNote = ""
+                    if (!alive && dev.auroxion.distros.data.Graphics.looksLikeRenderFailure(desktopLog) &&
+                        gfx.resolved != dev.auroxion.distros.data.Graphics.Mode.Software
+                    ) {
+                        val cpu = dev.auroxion.distros.data.Graphics.forWayland(gfx, null)
+                        Journal.record(
+                            "renderer fallback for '$name'",
+                            1,
+                            "the compositor exited with the rendering-server failure; restarting once on the CPU. " +
+                                "Its own words: " + desktopLog.lines().firstOrNull {
+                                    dev.auroxion.distros.data.Graphics.looksLikeRenderFailure(it)
+                                }.orEmpty().trim(),
+                        )
+                        val retryPlan = planEnvFor(name, pick.plan, cpu, prefs, false, false)
+                        runCatching { DesktopLauncher.stopExisting(name) }
+                        delay(1_000)
+                        started = DesktopLauncher.start(name, retryPlan, cpu, sandbox)
+                        if (started.ok) {
+                            plan = retryPlan
+                            gfx = cpu
+                            rendererNote = "VirGL was tried first and the compositor died on the rendering " +
+                                "server, so this launch was restarted on the CPU (GALLIUM_DRIVER=llvmpipe, " +
+                                "GSK_RENDERER=cairo, no VTEST variables). "
+                            delay(3_000)
+                            aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                            delay(3_000)
+                            alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                            desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
+                        } else {
+                            rendererNote = "VirGL failed on the rendering server and the CPU restart did not start either: " +
+                                started.output.take(200) + ". "
+                        }
+                    }
                     val sessions = runCatching { DesktopLauncher.sessionCount(name) }.getOrNull()
                     if (sessions != null && (plan.label == "GNOME" || plan.label == "Phosh")) {
                         desktopNote = "logind in the container reports $sessions session(s) after this launch. " +
@@ -1384,7 +1422,12 @@ class LaunchService : Service() {
                         (if (plan.args.isNotBlank()) " ${plan.args}" else "") +
                         " as ${plan.user}, from ${plan.foundBy}. " +
                         (if (alive) "It was still running six seconds later." else "It exited within six seconds.") +
-                        "\nGraphics: ${gfx.line}" +
+                        "\n" + rendererNote + "Graphics: " +
+                        (if (gfx.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL)
+                            "GPU through VirGL (" + gfx.line + ")"
+                        else if (gfx.resolved == dev.auroxion.distros.data.Graphics.Mode.Software)
+                            "CPU because VirGL refused (" + gfx.line + ")"
+                        else gfx.line) +
                         (if (ownershipNote.isBlank()) "" else "\n$ownershipNote") +
                         "\n$sandboxNote" +
                         (if (desktopLog.isBlank()) "" else "\nIts own log:\n$desktopLog") +
