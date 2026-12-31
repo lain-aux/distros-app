@@ -319,6 +319,14 @@ object Graphics {
             return Resolution(
                 asked = r.asked,
                 resolved = Mode.VirGL,
+                // Three variables and nothing else. zygone's own drop-in for VirGL
+                // (docs/gpu/virgl/virgl.conf, v1.6.0) is exactly
+                // "GALLIUM_DRIVER=virpipe VTEST_SOCKET_NAME=<socket>", and its GPU page
+                // adds the one warning that matters here: "Not together with
+                // LIBGL_ALWAYS_SOFTWARE=1, which asks Mesa for the CPU". The 27 Dec
+                // dumps that show "GL renderer: virgl (Mali-G57)" came from launches
+                // with no software flag; setting it sends the driver to llvmpipe and
+                // the GPU is never asked.
                 env = env(Mode.VirGL) + ("VTEST_SOCKET_NAME" to virglSocket),
                 why = "virpipe over the VirGL socket at $virglSocket, the phone's GPU served from the host",
                 fellBack = r.resolved != Mode.VirGL,

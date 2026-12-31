@@ -184,8 +184,137 @@ object DesktopLauncher {
         }
     }
 
+    /** The account the last launch ran its desktop as, for the diagnostics. */
+    val lastUser = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * What a launch could not ask a person for.
+     *
+     * The question this answers is whether the devkit ever attached to zygone's
+     * socket: the socket's inode from /proc/net/unix against the socket inodes the
+     * devkit process holds decides connect-vs-map in one line. Then what zygone
+     * advertises, read with wayland-info as the desktop's own account, because a
+     * missing xdg_wm_base or a wl_shm with no formats would explain a client that
+     * connects and never maps. Then the devkit's own log lines, and whether it is
+     * still alive a minute in.
+     */
+    suspend fun collectDiagnostics(name: String, user: String): String {
+        val script = """
+S=/run/zygone/wayland-0
+U="$user"
+echo "== the socket"
+ls -l "${'$'}S" 2>&1
+INO=${'$'}(grep " ${'$'}S${'$'}" /proc/net/unix 2>/dev/null | awk '{print ${'$'}7}' | head -n1)
+echo "socket_inode=${'$'}INO"
+echo "== the devkit"
+PID=${'$'}(ps -A -o pid=,args= 2>/dev/null | grep mutter-devkit | grep -v grep | awk '{print ${'$'}1}' | head -n1)
+echo "devkit_pid=${'$'}PID"
+if [ -n "${'$'}PID" ]; then
+  if kill -0 "${'$'}PID" 2>/dev/null; then echo "devkit_alive=yes"; else echo "devkit_alive=no"; fi
+  HOLD=${'$'}(ls -l /proc/"${'$'}PID"/fd 2>/dev/null | grep -o 'socket:\[[0-9]*\]' | tr -d 'socket:[]' | sort -u | tr '
+' ' ')
+  echo "devkit_sockets=${'$'}HOLD"
+  case " ${'$'}HOLD " in
+    *" ${'$'}INO "*) echo "holds_zygone_socket=yes" ;;
+    *) echo "holds_zygone_socket=no: the devkit is not connected to zygone's socket" ;;
+  esac
+else
+  echo "devkit_pid=none: no mutter-devkit process in the container"
+fi
+echo "== what zygone advertises"
+if command -v wayland-info >/dev/null 2>&1; then
+  UID_=${'$'}(id -u "${'$'}U" 2>/dev/null)
+  su -l "${'$'}U" -c "WAYLAND_DISPLAY=${'$'}S XDG_RUNTIME_DIR=/run/user/${'$'}UID_ wayland-info 2>&1 | head -n 90"
+else
+  echo "wayland-info is not installed in this image, so the interface list was not read"
+fi
+echo "== devkit log lines"
+grep -i 'devkit' /tmp/zygone-desktop.log 2>/dev/null | tail -n 40 || true
+echo "== end"
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = runCatching {
+            Shell.su("${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d | sh'", 90_000).output
+        }.getOrDefault("")
+        Journal.record("what the launch could not ask: '$name'", 0, out.take(4000))
+        return out
+    }
+
+    /**
+     * What answered, not what was asked for.
+     *
+     * The card used to name the renderer from the environment alone, which is a claim
+     * about intent: "virpipe" in the env and "llvmpipe" in the log are two different
+     * answers, and the second is the software rendering he already rejected. This asks
+     * a GL client inside the container, with the session's own environment, for the
+     * string Mesa hands it, so "virgl (Mali-G57)" and "llvmpipe (LLVM ...)" are told
+     * apart on the card itself.
+     */
+    suspend fun probeRenderer(name: String): String? {
+        val script = """
+[ -r /tmp/zygone-env.sh ] && . /tmp/zygone-env.sh
+[ -n "${'$'}WAYLAND_DISPLAY" ] || export WAYLAND_DISPLAY=/run/zygone/wayland-0
+export XDG_SESSION_TYPE=wayland
+if command -v eglinfo >/dev/null 2>&1; then
+  eglinfo -B -p wayland 2>&1 | grep -iE 'renderer|OpenGL version' | head -n 4
+elif command -v glxinfo >/dev/null 2>&1; then
+  glxinfo -B 2>&1 | grep -i 'renderer' | head -n 2
+else
+  echo __NOPROBE__
+fi
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = runCatching {
+            Shell.su(
+                "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > /tmp/zygone-probe.sh && " +
+                    "chmod 644 /tmp/zygone-probe.sh && sh /tmp/zygone-probe.sh 2>&1'",
+                45_000,
+            ).output
+        }.getOrNull() ?: return null
+        val lines = out.lines().map { it.trim() }.filter { it.isNotBlank() }
+        if (lines.any { it.contains("__NOPROBE__") }) return null
+        val said = lines.filter { it.contains("renderer", true) || it.contains("OpenGL version", true) }
+            .joinToString("; ").ifBlank { lines.take(2).joinToString("; ") }
+        if (said.isBlank()) return null
+        lastRendererSaid[name] = said
+        Journal.record("renderer in '$name'", 0, said)
+        return said
+    }
+
+    /**
+     * mutter's own account of the device it took.
+     *
+     * These are g_message lines from the native backend and the renderer: which
+     * renderer it created and for which device ("Created surfaceless renderer for
+     * '/dev/dri/card1'"), which GPU it made primary, whether a device was skipped,
+     * and the GBM format it chose. They answer "which device did the compositor use"
+     * from the compositor, so the card does not have to infer it from the absence of
+     * an error.
+     */
+    fun rendererEvidence(log: String): String? {
+        if (log.isBlank()) return null
+        val keys = listOf(
+            "Created ",
+            "selected as primary",
+            "Ignoring DRM device",
+            "Using GBM format",
+            "Failed to initialize accelerated",
+        )
+        val hits = log.lines().map { it.trim() }
+            .filter { line -> keys.any { line.contains(it, true) } }
+            .map { raw ->
+                val l = raw.removePrefix("** Message: ")
+                if (l.length > 15 && l[2] == ':' && l[5] == ':') l.substringAfter(": ") else l
+            }
+            .distinct()
+            .take(4)
+        return hits.joinToString("; ").ifBlank { null }
+    }
+
     /** What the last launch actually used for a container, for the card. */
     val lastRenderer = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** What a GL client in the desktop's own environment reported, for the card. */
+    val lastRendererSaid = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** Whether the desktop's account could open the container's DRM nodes. */
     val lastDriNote = java.util.concurrent.ConcurrentHashMap<String, String>()
 
@@ -1032,6 +1161,7 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
     ): ShellResult {
         val command = plan.command ?: return ShellResult(-1, "no desktop command to run")
         val user = plan.user.ifBlank { "root" }
+        lastUser[name] = user
 
         val uid = Shell.su("${Ds.BIN} --name='$name' run 'id -u $user 2>/dev/null'", 20_000)
             .output.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) }
@@ -1077,15 +1207,25 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
         // screen"), and the node is the path that works.
         // The nodes have to be openable before anything tries to open them.
         if (plan.label != "XFCE") runCatching { ensureDriAccess(name, user) }
-        val gfx = if (renderNodes > 0 && plan.label != "XFCE") {
+        // A DRM node does not win over VirGL any more: with a node present mutter builds
+        // a gbm renderer on it through kms_swrast, which is software, and the driver
+        // variables never get a say. VirGL, when a socket is listening, is the
+        // accelerated path and is kept; the node is only the fallback.
+        val gfx = if (renderNodes > 0 && plan.label != "XFCE" &&
+            graphics?.resolved != Graphics.Mode.VirGL
+        ) {
             Graphics.forRenderNode(graphics ?: Graphics.resolve(Graphics.Mode.Auto, Graphics.Host(), Graphics.Toggles()))
         } else graphics
         lastRenderer[name] = when {
-            renderNodes > 0 && plan.label != "XFCE" -> "render node (kms_swrast, GSK_RENDERER=cairo)"
-            gfx?.resolved == Graphics.Mode.VirGL -> "virpipe"
-            gfx?.resolved == Graphics.Mode.Software -> "CPU (llvmpipe)"
+            gfx?.resolved == Graphics.Mode.VirGL -> "virpipe (GPU through the host's VirGL server)"
+            renderNodes > 0 && plan.label != "XFCE" -> "render node, software (kms_swrast; VirGL is not listening)"
+            gfx?.resolved == Graphics.Mode.Software -> "CPU (llvmpipe; no VirGL and no render node)"
             else -> gfx?.resolved?.label ?: "none"
         }
+        // The DRM nodes are left exactly as they are: no udev rule, no tag, and no
+        // chown beyond ensureDriAccess above. Whether mutter takes the node and lands
+        // on kms_swrast is not something the app arranges or hides; it is read from
+        // mutter's own lines and named on the card.
         val virglLaunch = gfx?.resolved == Graphics.Mode.VirGL
         val softwareGtk = !virglLaunch && !glLibrary
 
@@ -1260,6 +1400,7 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
                 "echo ${base64(launcher)} | base64 -d > /tmp/zygone-desktop.sh && " +
                 "echo ${base64(starter)} | base64 -d > /tmp/zygone-start.sh && " +
                 "echo ${base64(session)} | base64 -d > /tmp/zygone-session.sh && " +
+                "echo ${base64(envBlock)} | base64 -d > /tmp/zygone-env.sh && " +
                 "chmod 755 /tmp/zygone-desktop.sh /tmp/zygone-start.sh /tmp/zygone-session.sh && " +
                 "chown $user /tmp/zygone-desktop.sh /tmp/zygone-start.sh /tmp/zygone-session.sh 2>/dev/null; " +
                 "chmod 1777 /tmp 2>/dev/null; " +

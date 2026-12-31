@@ -704,8 +704,21 @@ class LaunchService : Service() {
                 var shown = false
                 var ended = ""
                 val startedAt = System.currentTimeMillis()
+                var diagnosed = false
                 while (System.currentTimeMillis() - startedAt < DESKTOP_TIMEOUT_MS) {
                     val seconds = (System.currentTimeMillis() - startedAt) / 1000
+                    // A minute in, with nothing connected, the launch asks the questions
+                    // a person would otherwise have to type: is the devkit on zygone's
+                    // socket at all, and what does zygone actually advertise.
+                    if (!diagnosed && seconds >= 60) {
+                        diagnosed = true
+                        runCatching {
+                            DesktopLauncher.collectDiagnostics(
+                                name,
+                                DesktopLauncher.lastUser[name] ?: "root",
+                            )
+                        }
+                    }
                     Registry.launch(LaunchState(name, LaunchStage.Show, "Waiting for the desktop, ${seconds}s"))
                     notify(buildNotification(name, "Waiting for the desktop, ${seconds}s", showActions = false))
 
@@ -1427,12 +1440,27 @@ class LaunchService : Service() {
                     }
                     val used = runCatching { DesktopLauncher.lastRenderer[name] }.getOrNull()
                     val dri = runCatching { DesktopLauncher.lastDriNote[name] }.getOrNull()
+                    // Asked for and answered are two different facts. The env says what
+                    // this launch asked Mesa for; mutter's own lines say which device and
+                    // renderer it built; a GL client in that session says what Mesa
+                    // actually handed out. "virgl (Mali-G57)" and "llvmpipe" is the whole
+                    // answer, and it is read, not inferred.
+                    val mutterSaid = runCatching { DesktopLauncher.rendererEvidence(desktopLog) }.getOrNull()
+                    val probed = if (alive) runCatching { DesktopLauncher.probeRenderer(name) }.getOrNull() else null
+                    val rendererSaid = buildString {
+                        if (used != null) append("renderer asked for: $used. ")
+                        if (!mutterSaid.isNullOrBlank()) append("mutter itself: $mutterSaid. ")
+                        if (!probed.isNullOrBlank()) append("a GL client in that session reads: $probed. ")
+                        if (used != null && probed == null && mutterSaid.isNullOrBlank()) {
+                            append("Nothing in the session named a renderer, so which driver answered is not established. ")
+                        }
+                    }
                     desktopNote = desktopNote + "The app started the compositor itself: ${plan.command}" +
                         (if (plan.args.isNotBlank()) " ${plan.args}" else "") +
                         " as ${plan.user}, from ${plan.foundBy}. " +
                         (if (alive) "It was still running six seconds later." else "It exited within six seconds.") +
                         "\n" + rendererNote + "Graphics: " +
-                        (if (!used.isNullOrBlank()) "renderer used: $used. " else "") +
+                        rendererSaid +
                         (if (!dri.isNullOrBlank()) dri + " " else "") +
                         (if (gfx.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL)
                             "GPU through VirGL (" + gfx.line + ")"
