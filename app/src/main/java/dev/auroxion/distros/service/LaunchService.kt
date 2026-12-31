@@ -1572,6 +1572,7 @@ class LaunchService : Service() {
                     env = plan.env +
                         ("GALLIUM_DRIVER" to "virpipe") +
                         ("MESA_LOADER_DRIVER_OVERRIDE" to "virpipe") +
+                        ("VTEST_SOCKET_NAME" to dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET) +
                         ("WLR_RENDERER" to "gles2") +
                         ("WLR_RENDERER_FORCE_SOFTWARE" to "1") +
                         // Software mode sets this, and mesa's EGL reads it as "open
