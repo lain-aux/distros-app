@@ -62,6 +62,8 @@ class LaunchService : Service() {
     private var job: Job? = null
     /** The desktop install, kept so it can be stopped from the screen. */
     private var installJob: Job? = null
+    /** Containers whose compositor this process started and has not stopped. */
+    private val startedDesktopFor = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -959,7 +961,11 @@ class LaunchService : Service() {
                 Shell.su("${Ds.BIN} --name='$name' run 'test -e /dev/kgsl-3d0 && echo yes || echo no'", 20_000)
                     .output.contains("yes")
             }.getOrDefault(false)
-            val adjusted = dev.auroxion.distros.data.Graphics.forWayland(graphics, socketProbe)
+            val adjusted = if (node) {
+                dev.auroxion.distros.data.Graphics.forRenderNode(graphics)
+            } else {
+                dev.auroxion.distros.data.Graphics.forWayland(graphics, socketProbe)
+            }
             if (adjusted.resolved != graphics.resolved) {
                 gfx = adjusted
                 Journal.record("renderer for '$name': ${adjusted.resolved.label}", 1, adjusted.why)
@@ -1365,6 +1371,7 @@ class LaunchService : Service() {
                     }
                 }
                 var started = DesktopLauncher.start(name, plan, gfx, sandbox)
+                if (started.ok) startedDesktopFor.add(name)
                 if (!started.ok) {
                     desktopNote = "Starting the desktop inside the container failed: ${started.output.take(200)}"
                 } else {
@@ -1425,6 +1432,8 @@ class LaunchService : Service() {
                         "\n" + rendererNote + "Graphics: " +
                         (if (gfx.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL)
                             "GPU through VirGL (" + gfx.line + ")"
+                        else if (gfx.why.contains("render node"))
+                            "the DRM render node (" + gfx.line + ")"
                         else if (gfx.resolved == dev.auroxion.distros.data.Graphics.Mode.Software)
                             "CPU because VirGL refused (" + gfx.line + ")"
                         else gfx.line) +
@@ -1567,7 +1576,10 @@ class LaunchService : Service() {
         val overrideCommand = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_cmd_$name")
         val overrideUser = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_user_$name") ?: "root"
         val stored = dev.auroxion.distros.data.SafePrefs.string(prefs, "desktop_id_$name")
-        val found = if (overrideCommand == null && units.isEmpty()) {
+        // Detection runs whether or not the container ships a zygone-* unit: a unit is
+        // not a reason to stop looking for the desktop he picked, and a stale plasma
+        // unit was taking the whole desktop stage before this.
+        val found = if (overrideCommand == null) {
             runCatching { DesktopLauncher.detect(name) }.getOrDefault(emptyList())
         } else emptyList()
         if (wanted != null) prefs.edit().putString("desktop_id_$name", wanted).apply()
@@ -1981,6 +1993,27 @@ class LaunchService : Service() {
      */
     private suspend fun bindsFor(name: String, virgl: Boolean): List<String> {
         val binds = mutableListOf<String>()
+        // Nodes Droidspaces did not mirror. Its own mirroring covers what its list
+        // names; a driver that registers card1 as well is left out, and Mesa's
+        // software path on a vgem node needs the primary node too. Only nodes the
+        // container does not already have are bound, so this cannot collide with a
+        // node Droidspaces did mirror.
+        runCatching {
+            if (Ds.isRunning(name)) {
+                val host = Shell.su("ls /dev/dri 2>/dev/null").output.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                val guest = Shell.su("${Ds.BIN} --name='$name' run 'ls /dev/dri 2>/dev/null'", 20_000)
+                    .output.lines().map { it.trim() }.toSet()
+                val missing = host.filter { it !in guest }
+                if (missing.isNotEmpty()) {
+                    Journal.record(
+                        "DRM nodes for '$name'",
+                        1,
+                        "the container is missing " + missing.joinToString(", ") + "; binding them for the next start",
+                    )
+                    missing.forEach { binds += "/dev/dri/$it:/dev/dri/$it" }
+                }
+            }
+        }
         if (!runCatching { Ds.hasZygoneBind(name) }.getOrDefault(true)) binds += "${Zy.GUEST}:/run/zygone"
         if (virgl && !runCatching { Ds.hasBind(name, dev.auroxion.distros.data.VirglServer.SHARED_GUEST_DIR) }.getOrDefault(true)) {
             binds += dev.auroxion.distros.data.VirglServer.SHARED_BIND
@@ -2413,8 +2446,36 @@ class LaunchService : Service() {
      * for a container Droidspaces never brought up.
      */
     override fun onDestroy() {
+        // Android ending this service is not the desktop failing. The compositor is
+        // started detached and keeps running - his dump has the service destroyed one
+        // second after gnome-shell started, and the shell then running for minutes - so
+        // a launch that had already started its compositor is recorded as started and
+        // no longer watched, not as a failure.
         val running = Registry.launches.value.filterValues { !it.finished && it.failure == null }
         running.forEach { (name, state) ->
+            if (state.stage == LaunchStage.Desktop && startedDesktopFor.contains(name)) {
+                Registry.launch(
+                    state.copy(
+                        stage = LaunchStage.Show,
+                        detail = "The desktop is running in the container. The app stopped watching when Android " +
+                            "ended the launch service, which does not stop it: the compositor was started detached.",
+                        failure = null,
+                        finished = true,
+                        completed = state.completed + LaunchStage.Desktop,
+                        note = listOf(
+                            state.note,
+                            "Android ended the launch service after the compositor was started; the desktop keeps " +
+                                "running because it was started detached.",
+                        ).filter { it.isNotBlank() }.joinToString("\n\n"),
+                    ),
+                )
+                Journal.record(
+                    "launch for '$name': the service was destroyed after the desktop started",
+                    0,
+                    "recorded as started, not failed: the compositor runs detached",
+                )
+                return@forEach
+            }
             Journal.record(
                 "launch for '$name' was stopped before it finished",
                 1,

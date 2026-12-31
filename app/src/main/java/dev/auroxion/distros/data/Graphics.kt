@@ -284,6 +284,29 @@ object Graphics {
      * nothing means llvmpipe, said out loud, because virpipe with no socket is a
      * compositor that dies with "lost connection to rendering server".
      */
+    /**
+     * What a Wayland desktop gets when the container has a DRM render node.
+     *
+     * With a node present the compositor can build a gbm renderer on it, and Mesa's
+     * software path then wants the PRIMARY node as well (the dump: "failed to open
+     * /dev/dri/card1: Permission denied" then "egl: failed to create dri2 screen").
+     * Forcing virpipe here is wrong: it sends the driver to a server the compositor
+     * cannot use and leaves the node unused. So no driver override at all, and the
+     * software flag makes Mesa fall back to kms_swrast on the node.
+     */
+    fun forRenderNode(r: Resolution): Resolution = Resolution(
+        asked = r.asked,
+        resolved = Mode.Software,
+        env = listOf(
+            "LIBGL_ALWAYS_SOFTWARE" to "1",
+            "GSK_RENDERER" to "cairo",
+        ),
+        why = "the DRM render node in this container (kms_swrast through it, GSK_RENDERER=cairo). " +
+            "No driver override and no VirGL: with a node present the compositor builds its own renderer, " +
+            "and virpipe would point the driver at a server it cannot use",
+        fellBack = r.resolved != Mode.Software,
+    )
+
     /** The compositor's own words when it could not use the rendering server. */
     fun looksLikeRenderFailure(log: String): Boolean =
         log.contains("lost connection to rendering server", ignoreCase = true) ||
