@@ -1425,11 +1425,13 @@ class LaunchService : Service() {
                         desktopNote = "logind in the container reports $sessions session(s) after this launch. " +
                             (if (sessions == 0) "A Wayland shell with no session is the case gnome-shell refuses; " else "")
                     }
+                    val used = runCatching { DesktopLauncher.lastRenderer[name] }.getOrNull()
                     desktopNote = desktopNote + "The app started the compositor itself: ${plan.command}" +
                         (if (plan.args.isNotBlank()) " ${plan.args}" else "") +
                         " as ${plan.user}, from ${plan.foundBy}. " +
                         (if (alive) "It was still running six seconds later." else "It exited within six seconds.") +
                         "\n" + rendererNote + "Graphics: " +
+                        (if (!used.isNullOrBlank()) "renderer used: $used. " else "") +
                         (if (gfx.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL)
                             "GPU through VirGL (" + gfx.line + ")"
                         else if (gfx.why.contains("render node"))

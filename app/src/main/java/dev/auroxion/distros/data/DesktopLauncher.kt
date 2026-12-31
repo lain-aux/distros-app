@@ -184,6 +184,9 @@ object DesktopLauncher {
         }
     }
 
+    /** What the last launch actually used for a container, for the card. */
+    val lastRenderer = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     /** The binary a desktop id names, from the recipes: "gnome" -> "gnome-shell". */
     fun recipeBinary(id: String): String? =
         RECIPES.firstOrNull { it.id == id }?.path?.substringAfterLast('/')
@@ -1011,7 +1014,22 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
         // The two branches are separate on purpose: a VirGL launch gets the server and
         // its environment, and only a launch that is not VirGL gets the software GTK
         // renderer. Mixing them would hand the session virpipe and cairo at once.
-        val virglLaunch = graphics?.resolved == Graphics.Mode.VirGL
+        // The node can appear between the desktop stage's probes and this one - on his
+        // phone it did, six seconds later - so the decision is taken here, with the
+        // answer from this moment, not earlier. A container with a render node does not
+        // get virpipe, whatever the container's own enable_virgl says: virpipe is what
+        // made the devkit fail to create its window ("egl: failed to create dri2
+        // screen"), and the node is the path that works.
+        val gfx = if (renderNodes > 0 && plan.label != "XFCE") {
+            Graphics.forRenderNode(graphics ?: Graphics.resolve(Graphics.Mode.Auto, Graphics.Host(), Graphics.Toggles()))
+        } else graphics
+        lastRenderer[name] = when {
+            renderNodes > 0 && plan.label != "XFCE" -> "render node (kms_swrast, GSK_RENDERER=cairo)"
+            gfx?.resolved == Graphics.Mode.VirGL -> "virpipe"
+            gfx?.resolved == Graphics.Mode.Software -> "CPU (llvmpipe)"
+            else -> gfx?.resolved?.label ?: "none"
+        }
+        val virglLaunch = gfx?.resolved == Graphics.Mode.VirGL
         val softwareGtk = !virglLaunch && !glLibrary
 
         val hasDbus = Shell.su("${Ds.BIN} --name='$name' run 'test -x /usr/bin/dbus-run-session'", 20_000).ok
@@ -1085,7 +1103,7 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
             // The mode's own variables first, then what this desktop or this launch
             // adds: the more specific one wins, which is what makes a diagnostic able
             // to override the mode without a second mechanism.
-            graphics?.env?.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
+            gfx?.env?.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
             plan.env.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
             // Who the session says it is. GNOME's own apps check this before they will
             // run at all ("Running gnome-control-center is only supported under GNOME and
