@@ -287,21 +287,25 @@ fi
      * These are g_message lines from the native backend and the renderer: which
      * renderer it created and for which device ("Created surfaceless renderer for
      * '/dev/dri/card1'"), which GPU it made primary, whether a device was skipped,
-     * and the GBM format it chose. They answer "which device did the compositor use"
-     * from the compositor, so the card does not have to infer it from the absence of
-     * an error.
+     * and the GBM format it chose. They are read from the desktop's log in the
+     * container rather than from the card's twenty-line tail, because mutter says
+     * them in its first seconds and the tail is long past them by the time the card
+     * is written. That way "which device did the compositor use" comes from the
+     * compositor, not from the absence of an error.
      */
-    fun rendererEvidence(log: String): String? {
-        if (log.isBlank()) return null
-        val keys = listOf(
-            "Created ",
-            "selected as primary",
-            "Ignoring DRM device",
-            "Using GBM format",
-            "Failed to initialize accelerated",
-        )
-        val hits = log.lines().map { it.trim() }
-            .filter { line -> keys.any { line.contains(it, true) } }
+    suspend fun rendererEvidence(name: String): String? {
+        val script = """
+grep -aE 'Created .*renderer|selected as primary|Ignoring DRM device|Using GBM format|Failed to initialize accelerated' /tmp/zygone-desktop.log 2>/dev/null | tail -n 6
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = runCatching {
+            Shell.su(
+                "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > /tmp/zygone-evidence.sh && " +
+                    "sh /tmp/zygone-evidence.sh 2>&1'",
+                30_000,
+            ).output
+        }.getOrNull() ?: return null
+        val hits = out.lines().map { it.trim() }.filter { it.isNotBlank() }
             .map { raw ->
                 val l = raw.removePrefix("** Message: ")
                 if (l.length > 15 && l[2] == ':' && l[5] == ':') l.substringAfter(": ") else l

@@ -1445,7 +1445,7 @@ class LaunchService : Service() {
                     // renderer it built; a GL client in that session says what Mesa
                     // actually handed out. "virgl (Mali-G57)" and "llvmpipe" is the whole
                     // answer, and it is read, not inferred.
-                    val mutterSaid = runCatching { DesktopLauncher.rendererEvidence(desktopLog) }.getOrNull()
+                    val mutterSaid = runCatching { DesktopLauncher.rendererEvidence(name) }.getOrNull()
                     val probed = if (alive) runCatching { DesktopLauncher.probeRenderer(name) }.getOrNull() else null
                     val rendererSaid = buildString {
                         if (used != null) append("renderer asked for: $used. ")
