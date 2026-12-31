@@ -940,7 +940,26 @@ class LaunchService : Service() {
         var gfx = graphics
         if (plan.command != null && plan.label != "XFCE") {
             val node = runCatching { Ds.guestRenderNode(name) }.getOrDefault(false)
-            val adjusted = dev.auroxion.distros.data.Graphics.forWayland(graphics, node)
+            // Which VirGL socket is actually listening inside the container, if any:
+            // the app's own server behind the bind mount, or Droidspaces' bridge at
+            // Mesa's default path. The renderer is chosen from the answer, so a
+            // compositor is never handed virpipe with nothing to connect to.
+            val socketProbe = runCatching {
+                Shell.su(
+                    // Droidspaces' bridge path first, because it is the one that has been
+                    // serving the desktop all along; the app's own server second.
+                    "${Ds.BIN} --name='$name' run 'for p in /tmp/.virgl_test " +
+                        dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET_SHARED + "; do " +
+                        "[ -S ${'$'}p ] && { echo ${'$'}p; break; }; done'",
+                    25_000,
+                ).output.lines().map { it.trim() }.firstOrNull { it.startsWith("/") }
+            }.getOrNull()
+            Journal.record("VirGL socket in '$name'", if (socketProbe != null) 0 else 1, socketProbe ?: "none listening")
+            val kgsl = runCatching {
+                Shell.su("${Ds.BIN} --name='$name' run 'test -e /dev/kgsl-3d0 && echo yes || echo no'", 20_000)
+                    .output.contains("yes")
+            }.getOrDefault(false)
+            val adjusted = dev.auroxion.distros.data.Graphics.forWayland(graphics, socketProbe)
             if (adjusted.resolved != graphics.resolved) {
                 gfx = adjusted
                 Journal.record("renderer for '$name': ${adjusted.resolved.label}", 1, adjusted.why)

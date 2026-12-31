@@ -257,6 +257,47 @@ object DesktopLauncher {
     }
 
     /**
+     * What a desktop's session calls itself.
+     *
+     * XDG_CURRENT_DESKTOP is what libgnome-desktop, gnome-control-center and half the
+     * GNOME stack read before they will run; KDE reads it too. Set from the desktop
+     * this launch actually starts, so it cannot disagree with the binary.
+     */
+    fun sessionIdentity(label: String): List<Pair<String, String>> = when (label) {
+        "GNOME" -> listOf(
+            "XDG_CURRENT_DESKTOP" to "GNOME",
+            "XDG_SESSION_DESKTOP" to "gnome",
+            "DESKTOP_SESSION" to "gnome",
+        )
+        "Phosh" -> listOf(
+            "XDG_CURRENT_DESKTOP" to "Phosh",
+            "XDG_SESSION_DESKTOP" to "phosh",
+            "DESKTOP_SESSION" to "phosh",
+        )
+        "Plasma Mobile" -> listOf(
+            "XDG_CURRENT_DESKTOP" to "KDE",
+            "XDG_SESSION_DESKTOP" to "plasma-mobile",
+            "DESKTOP_SESSION" to "plasmamobile",
+        )
+        "Plasma" -> listOf(
+            "XDG_CURRENT_DESKTOP" to "KDE",
+            "XDG_SESSION_DESKTOP" to "plasma",
+            "DESKTOP_SESSION" to "plasma",
+        )
+        "XFCE" -> listOf(
+            "XDG_CURRENT_DESKTOP" to "XFCE",
+            "XDG_SESSION_DESKTOP" to "xfce",
+            "DESKTOP_SESSION" to "xfce",
+        )
+        "sway", "labwc", "cage", "Weston" -> listOf(
+            "XDG_CURRENT_DESKTOP" to label,
+            "XDG_SESSION_DESKTOP" to label.lowercase(),
+            "DESKTOP_SESSION" to label.lowercase(),
+        )
+        else -> emptyList()
+    }
+
+    /**
      * Whether this container can give a process a real logind session.
      *
      * gnome-shell needs one: as root it asks logind for uid 0, gets NoSuchUser and
@@ -983,6 +1024,28 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
         // lightest path that runs pam_systemd; the probe says whether this image has
         // it before anything depends on it.
         val wantsSession = plan.label == "GNOME" || plan.label == "Phosh"
+        // Linger is the piece that decides it: without a lingering user, logind answers
+        // NoSuchUser for that uid however the process was started, so su -l alone is
+        // not enough. Set before the session, and read back.
+        var lingerNote = ""
+        if (wantsSession && user != "root") {
+            val said = runCatching {
+                Shell.su("${Ds.BIN} --name='$name' run 'loginctl enable-linger $user 2>&1'", 30_000).output.trim()
+            }.getOrDefault("")
+            val state = runCatching {
+                Shell.su(
+                    "${Ds.BIN} --name='$name' run 'loginctl show-user $user -p Linger 2>/dev/null | cut -d= -f2'",
+                    25_000,
+                ).output.trim()
+            }.getOrDefault("")
+            val on = state.contains("yes")
+            Journal.record("linger for $user in '$name'", if (on) 0 else 1, "Linger=$state ${said.take(120)}")
+            if (!on) {
+                lingerNote = "logind does not report linger for $user" +
+                    (if (said.isNotBlank()) " (it said: ${said.take(160)})" else "") +
+                    ", and a shell for a non-lingering user gets NoSuchUser from logind."
+            }
+        }
         val pam = if (wantsSession && user != "root") runCatching { pamSessionProbe(name) }.getOrNull() else null
         val pamRun = pam?.usable == true
         if (pam != null) {
@@ -1024,6 +1087,14 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
             // to override the mode without a second mechanism.
             graphics?.env?.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
             plan.env.forEach { (k, v) -> append("export ").append(k).append("=").append(v).append("\n") }
+            // Who the session says it is. GNOME's own apps check this before they will
+            // run at all ("Running gnome-control-center is only supported under GNOME and
+            // Unity, exiting"), and it has to be set here rather than in the recipe,
+            // because su -l resets the environment and anything exported outside the
+            // session script is gone by the time the shell starts.
+            sessionIdentity(plan.label).forEach { (k, v) ->
+                append("export ").append(k).append("=").append(v).append("\n")
+            }
             // The two sandboxes the image's own launcher turns off when bwrap cannot
             // work, and only then. Both are real security layers: image decoding and
             // web content run with the desktop user's privileges, which for a root

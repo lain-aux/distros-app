@@ -271,41 +271,40 @@ object Graphics {
      * quietly doing nothing.
      */
     /**
-     * The renderer a Wayland desktop may have, from zygone's own table.
+     * Which VirGL socket a Wayland desktop's Mesa is pointed at, if any.
      *
-     * docs/desktops/zygone-desktop's GPU case refuses VirGL for a Wayland desktop in
-     * its own words: "VirGL draws a program, not a Wayland desktop, which turns
-     * black". It uses virpipe only for the X11 path, through Xwayland. Handing a
-     * Wayland compositor virpipe is what a real launch died of: "lost connection to
-     * rendering server on 8 read -1 22".
+     * Order matters and it is not ours to invent. Droidspaces' own bridge serves
+     * /tmp/.virgl_test inside the container, which is also Mesa's default path, and
+     * that is what phosh has been rendering through all along. The app's own server
+     * listens behind the bind mount at /var/lib/distros-virgl/.virgl_test. Pointing
+     * every desktop at the second one, as this app started doing, moved the driver
+     * away from the socket that was actually serving and killed the renderer.
      *
-     * So a Wayland desktop gets the phone's own driver when the container has a render
-     * node, and the CPU when it does not. Never virpipe.
+     * So: the bridge's path if it is a socket, else the app's own, else nothing - and
+     * nothing means llvmpipe, said out loud, because virpipe with no socket is a
+     * compositor that dies with "lost connection to rendering server".
      */
-    fun forWayland(r: Resolution, renderNode: Boolean): Resolution {
-        if (r.resolved != Mode.VirGL) return r
-        return if (renderNode) {
-            Resolution(
+    fun forWayland(r: Resolution, virglSocket: String?): Resolution {
+        if (virglSocket != null) {
+            return Resolution(
                 asked = r.asked,
-                resolved = Mode.Auto,
-                env = emptyList(),
-                why = "the phone's own GPU driver through the container's render node; " +
-                    "zygone refuses VirGL for a Wayland desktop (its own table: \"VirGL draws a program, " +
-                    "not a Wayland desktop, which turns black\"), and virpipe is kept for the X11 path",
-                fellBack = true,
-                needsDroidspacesVirgl = false,
-            )
-        } else {
-            Resolution(
-                asked = r.asked,
-                resolved = Mode.Software,
-                env = env(Mode.Software),
-                why = "the CPU, because this container has no render node and zygone refuses VirGL for a " +
-                    "Wayland desktop (\"VirGL draws a program, not a Wayland desktop, which turns black\")",
-                fellBack = true,
+                resolved = Mode.VirGL,
+                env = env(Mode.VirGL) + ("VTEST_SOCKET_NAME" to virglSocket),
+                why = "virpipe over the VirGL socket at $virglSocket, the phone's GPU served from the host",
+                fellBack = r.resolved != Mode.VirGL,
                 needsDroidspacesVirgl = false,
             )
         }
+        return Resolution(
+            asked = r.asked,
+            resolved = Mode.Software,
+            env = env(Mode.Software),
+            why = "the CPU: no VirGL socket is listening at /tmp/.virgl_test or " + VIRGL_GUEST_SOCKET_SHARED +
+                " in this container, and virpipe without a socket is a compositor that dies with " +
+                "\"lost connection to rendering server\". Software rendering is slow - every pixel is " +
+                "drawn on the processor",
+            fellBack = r.resolved != Mode.Software,
+        )
     }
 
     fun resolve(asked: Mode, host: Host, t: Toggles): Resolution {
