@@ -121,8 +121,14 @@ fun DesktopInstallOffer(env: NavEnv, name: String) {
                 if (known != null) {
                     TextButton(onClick = {
                         asking = false
-                        vm.installDesktop(name)
+                        vm.installDesktop(name, DesktopInstall.PHOSH)
                     }) { Text("Install Phosh") }
+                    // GNOME goes through the same path with a different package set
+                    // and a different session binary, not a second architecture.
+                    TextButton(onClick = {
+                        asking = false
+                        vm.installDesktop(name, DesktopInstall.GNOME)
+                    }) { Text("Install GNOME") }
                 }
                 // Plasma Mobile is the other real path, and it is set up in its own
                 // order: packages, then KDE's own files, and the screen last.

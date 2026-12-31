@@ -751,8 +751,8 @@ class DistrosViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Install a graphical environment into a container that has none. */
-    fun installDesktop(name: String) {
-        dev.auroxion.distros.service.LaunchService.installDesktop(getApplication(), name)
+    fun installDesktop(name: String, desktop: String = DesktopInstall.PHOSH) {
+        dev.auroxion.distros.service.LaunchService.installDesktop(getApplication(), name, desktop)
     }
 
     /** Plasma Mobile: packages, then KDE's own files, in that order. */

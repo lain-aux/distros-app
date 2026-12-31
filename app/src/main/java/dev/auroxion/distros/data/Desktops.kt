@@ -32,6 +32,7 @@ data class DesktopOption(
 object Desktops {
 
     const val PHOSH = "phosh"
+    const val GNOME = "gnome"
     const val PLASMA_MOBILE = "plasma-mobile"
 
     val options = listOf(
@@ -45,6 +46,18 @@ object Desktops {
                 "debian" to "phosh (trixie)",
                 "arch" to "phosh (extra) + squeekboard",
                 "fedora" to "phosh + stevia-phosh-osk-provider",
+            ),
+        ),
+        DesktopOption(
+            id = GNOME,
+            label = "GNOME",
+            blurb = "GNOME Shell in a window on zygone's socket, the way GNOME runs a shell in a window: gnome-shell --nested --wayland.",
+            available = true,
+            packages = mapOf(
+                "arch" to "gnome-shell + gnome-session, gnome-control-center, gnome-terminal",
+                "debian" to "gnome-shell + gnome-session, gnome-control-center, gnome-terminal",
+                "fedora" to "gnome-shell + gnome-session, gnome-control-center, gnome-terminal",
+                "alpine" to "gnome-shell + gnome-session (community)",
             ),
         ),
         DesktopOption(

@@ -43,7 +43,68 @@ object DesktopInstall {
      * answer: it means the app will not invent a package name for a family it
      * does not know.
      */
-    fun plan(reading: Reading): Plan? {
+    /** The desktops this installer knows how to put in a container. */
+    const val PHOSH = "phosh"
+    const val GNOME = "gnome"
+
+    /**
+     * The package set for a desktop, or null when there is none for that family.
+     *
+     * One seam, two desktops: the family is read from the container and the desktop
+     * is a parameter, so adding GNOME did not fork the install path. Everything
+     * downstream (the probe, the launcher, the launch) is unchanged.
+     */
+    fun plan(reading: Reading, desktop: String = PHOSH): Plan? = when (desktop) {
+        GNOME -> gnomePlan(reading)
+        else -> phoshPlan(reading)
+    }
+
+    /**
+     * GNOME, for a phone-sized screen.
+     *
+     * The session binary is gnome-shell, and GNOME's own way to run a shell in a
+     * window is `gnome-shell --nested --wayland` inside a session bus, which is
+     * exactly the shape this app launches a desktop in. The packages are the shell
+     * and the session pieces it needs; the compositor is mutter, which comes with
+     * gnome-shell.
+     */
+    fun gnomePlan(reading: Reading): Plan? {
+        val f = reading.family
+        fun has(vararg words: String) = words.any { f.split(' ', '=').any { w -> w == it } }
+        return when {
+            has("arch") -> Plan(
+                "Arch", "pacman",
+                listOf("gnome-shell", "gnome-session", "gnome-control-center", "gnome-terminal", "xdg-desktop-portal-gnome"),
+                "",
+                "Arch's gnome-shell pulls mutter and the rest of the shell; gnome-session gives it a session, the portal its file dialogs and gnome-terminal a terminal to open.",
+                "archlinux.org",
+            )
+            has("debian", "ubuntu") -> Plan(
+                "Debian", "apt",
+                listOf("gnome-shell", "gnome-session", "gnome-control-center", "gnome-terminal", "xdg-desktop-portal-gnome"),
+                "",
+                "Debian trixie's gnome-shell with gnome-session; the shell binary is what the app starts, nested.",
+                "deb.debian.org",
+            )
+            has("fedora") -> Plan(
+                "Fedora", "dnf",
+                listOf("gnome-shell", "gnome-session", "gnome-control-center", "gnome-terminal", "xdg-desktop-portal-gnome"),
+                "",
+                "Fedora's gnome-shell with gnome-session.",
+                "dl.fedoraproject.org",
+            )
+            has("alpine") -> Plan(
+                "Alpine", "apk",
+                listOf("gnome-shell", "gnome-session", "gnome-terminal"),
+                "",
+                "Alpine carries gnome-shell in community, so that repository has to be enabled by the image itself.",
+                "dl-cdn.alpinelinux.org",
+            )
+            else -> null
+        }
+    }
+
+    fun phoshPlan(reading: Reading): Plan? {
         val f = reading.family
         fun has(vararg words: String) = words.any { f.split(' ', '=').any { w -> w == it } }
         return when {

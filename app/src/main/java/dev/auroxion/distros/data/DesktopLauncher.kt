@@ -73,6 +73,13 @@ object DesktopLauncher {
             env = mapOf("QT_QPA_PLATFORM" to "wayland")),
         Recipe("xfce", "/usr/bin/startxfce4", "XFCE", false),
         Recipe("phosh", "/usr/bin/phosh-session", "Phosh", true, wlroots = true),
+        // GNOME, started the way GNOME documents a shell in a window:
+        // `gnome-shell --nested --wayland`, inside the session bus the launcher
+        // already provides. mutter is not wlroots, so none of the WLR_ variables
+        // mean anything to it.
+        Recipe("gnome", "/usr/bin/gnome-shell", "GNOME", true,
+            args = "--nested --wayland",
+            env = mapOf("XDG_CURRENT_DESKTOP" to "GNOME", "XDG_SESSION_TYPE" to "wayland")),
         Recipe("sway", "/usr/bin/sway", "sway", false, wlroots = true),
         Recipe("labwc", "/usr/bin/labwc", "labwc", false, wlroots = true),
         Recipe("cage", "/usr/bin/cage", "cage", false, wlroots = true),

@@ -201,7 +201,8 @@ class LaunchService : Service() {
                 if (name.isBlank()) return START_NOT_STICKY
                 // Never twice at once for one container.
                 if (Registry.deskInstallRunning(name)) return START_NOT_STICKY
-                installJob = scope.launch { installDesktop(name) }
+                val desktop = intent.getStringExtra(EXTRA_DESKTOP_KIND).orEmpty().ifBlank { DesktopInstall.PHOSH }
+                installJob = scope.launch { installDesktop(name, desktop) }
                 return START_NOT_STICKY
             }
 
@@ -2064,7 +2065,7 @@ class LaunchService : Service() {
      * network is told before the package manager is asked to fail halfway. The
      * command is in the state the whole time, so what is shown is what runs.
      */
-    private suspend fun installDesktop(name: String) {
+    private suspend fun installDesktop(name: String, desktop: String = DesktopInstall.PHOSH) {
         val started = System.currentTimeMillis()
         fun state(stage: String, command: String = "", family: String = "", detail: String = "", running: Boolean = true, failure: String? = null, finished: Boolean = false) =
             Registry.DeskInstall(
@@ -2080,7 +2081,7 @@ class LaunchService : Service() {
                     failure = "The container did not answer with /etc/os-release: ${Reasons.describe(failure)}"))
                 return
             }
-            val plan = DesktopInstall.plan(reading)
+            val plan = DesktopInstall.plan(reading, desktop)
             if (plan == null) {
                 val said = buildString {
                     append("This container says ID=${reading.id.ifBlank { "(nothing)" }}")
@@ -2250,6 +2251,8 @@ class LaunchService : Service() {
         const val ACTION_INSTALL_DESKTOP = "dev.auroxion.distros.INSTALL_DESKTOP"
         const val ACTION_INSTALL_KDE = "dev.auroxion.distros.INSTALL_KDE"
         const val ACTION_INSTALL_PLASMA = "dev.auroxion.distros.INSTALL_PLASMA"
+        /** Which desktop the install action is for: phosh or gnome. */
+        const val EXTRA_DESKTOP_KIND = "desktop_kind"
         const val ACTION_CANCEL_INSTALL = "dev.auroxion.distros.CANCEL_INSTALL"
         const val ACTION_STOP_CONTAINER = "dev.auroxion.distros.STOP_CONTAINER"
         const val EXTRA_NAME = "name"
@@ -2278,11 +2281,12 @@ class LaunchService : Service() {
         }
 
         /** Install a graphical environment into a container that has none. */
-        fun installDesktop(context: Context, name: String) {
+        fun installDesktop(context: Context, name: String, desktop: String = DesktopInstall.PHOSH) {
             context.startService(
                 Intent(context, LaunchService::class.java)
                     .setAction(ACTION_INSTALL_DESKTOP)
                     .putExtra(EXTRA_NAME, name)
+                    .putExtra(EXTRA_DESKTOP_KIND, desktop)
             )
         }
 
