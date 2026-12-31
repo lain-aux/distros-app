@@ -256,6 +256,61 @@ object DesktopLauncher {
             "\n\nA Wayland session needs a real user account; GNOME and phosh do not work as root."
     }
 
+    /**
+     * Whether this container can give a process a real logind session.
+     *
+     * gnome-shell needs one: as root it asks logind for uid 0, gets NoSuchUser and
+     * never finishes coming up. Running as a user is not enough either, because
+     * Droidspaces' --user is an exec, not a login: no PAM, no session. `su -l` is the
+     * lightest thing that runs pam_systemd, so what matters is that su is there, that
+     * PAM is what it uses, and that logind is up to accept the session.
+     */
+    suspend fun pamSessionProbe(name: String): PamSession {
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run '" +
+                "command -v su 2>/dev/null; " +
+                "ls /usr/lib/security/pam_systemd.so /lib/security/pam_systemd.so /usr/lib64/security/pam_systemd.so 2>/dev/null | head -n 1; " +
+                "grep -l pam_systemd /etc/pam.d/system-auth /etc/pam.d/su /etc/pam.d/common-session 2>/dev/null | head -n 1; " +
+                "command -v loginctl 2>/dev/null; " +
+                "systemctl is-active systemd-logind 2>/dev/null'",
+            30_000,
+        ).output.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val su = out.firstOrNull { it == "su" || it.endsWith("/su") }
+        val pamModule = out.firstOrNull { it.endsWith("pam_systemd.so") }
+        val pamConf = out.firstOrNull { it.startsWith("/etc/pam.d/") }
+        val loginctl = out.firstOrNull { it == "loginctl" || it.endsWith("/loginctl") }
+        val logind = out.firstOrNull { it == "active" || it == "inactive" || it == "failed" }
+        return PamSession(su, pamModule, pamConf, loginctl, logind)
+    }
+
+    data class PamSession(
+        val su: String?,
+        val pamModule: String?,
+        val pamConfig: String?,
+        val loginctl: String?,
+        val logindState: String?,
+    ) {
+        /** su plus pam_systemd plus a live logind: a session is what the launch gets. */
+        val usable: Boolean get() = su != null && (pamModule != null || pamConfig != null) && logindState == "active"
+
+        val why: String
+            get() = when {
+                su == null -> "the container has no su, so nothing here can start a PAM session"
+                pamModule == null && pamConfig == null -> "su is there, but PAM in this image does not load pam_systemd, so su would not create a logind session"
+                logindState != "active" -> "systemd-logind is ${logindState ?: "not answering"} in the container, so a session cannot be registered"
+                else -> "su -l creates a logind session here"
+            }
+    }
+
+    /** How many sessions logind has for this container, asked after a launch. */
+    suspend fun sessionCount(name: String): Int? {
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'loginctl list-sessions --no-legend 2>/dev/null | wc -l'",
+            25_000,
+        ).output
+        return out.lines().map { it.trim() }.lastOrNull { it.toIntOrNull() != null }?.toIntOrNull()
+    }
+
     suspend fun units(name: String): List<String> =
         Shell.su("${Ds.BIN} --name='$name' run 'ls /etc/systemd/system/zygone-* 2>/dev/null'", 25_000)
             .output.lines()
@@ -922,8 +977,24 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
         val xwayland = plan.label == "XFCE" &&
             Shell.su("${Ds.BIN} --name='$name' run 'test -x /usr/bin/Xwayland'", 20_000).ok
 
-        val launcher = buildString {
-            append("#!/bin/sh\n")
+        // A Wayland session is not just a user, it is a logind session. Droidspaces'
+        // --user is an exec, not a login, so nothing registers one and gnome-shell
+        // answers "NoSuchUser" for whichever account it runs as. su -l is the
+        // lightest path that runs pam_systemd; the probe says whether this image has
+        // it before anything depends on it.
+        val wantsSession = plan.label == "GNOME" || plan.label == "Phosh"
+        val pam = if (wantsSession && user != "root") runCatching { pamSessionProbe(name) }.getOrNull() else null
+        val pamRun = pam?.usable == true
+        if (pam != null) {
+            Journal.record(
+                "logind session for '$name'",
+                if (pamRun) 0 else 1,
+                "su=${pam.su ?: "missing"} pam_systemd=${pam.pamModule ?: pam.pamConfig ?: "not loaded"} " +
+                    "logind=${pam.logindState ?: "no answer"} -> " + pam.why,
+            )
+        }
+
+        val envBlock = buildString {
             append("# Written by Distros. The compositor, with the environment this app composed.\n")
             append("export HOME=").append(home).append("\n")
             append("export XDG_RUNTIME_DIR=").append(runtime).append("\n")
@@ -967,13 +1038,22 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
                 append("export GLYCIN_DISABLE_SANDBOX=i-know-the-risks\n")
                 append("export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1\n")
             }
+        }
+
+        val launcher = buildString {
+            append("#!/bin/sh\n")
+            append(envBlock)
             append("cd ").append(home).append(" 2>/dev/null\n")
             if (xwayland) {
                 append("nohup /usr/bin/Xwayland :1 -noreset >/tmp/zygone-xwayland.log 2>&1 &\n")
                 append("i=0; while [ ! -S /tmp/.X11-unix/X1 ] && [ \$i -lt 100 ]; do sleep 0.1; i=\$((i+1)); done\n")
                 append("export DISPLAY=:1\n")
             }
-            if (hasDbus) {
+            if (pamRun) {
+                // The login shell is what runs PAM, so the whole environment is in the
+                // session script: su -l would drop anything exported out here.
+                append("exec su -l ").append(user).append(" -c 'sh /tmp/zygone-session.sh'\n")
+            } else if (hasDbus) {
                 append("exec /usr/bin/dbus-run-session -- /tmp/zygone-session.sh\n")
             } else {
                 append("exec ").append(command)
@@ -990,6 +1070,7 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
         // session spawns, not only on the process we exec.
         val session = buildString {
             append("#!/bin/sh\n")
+            append(envBlock)
             append("if command -v dbus-update-activation-environment >/dev/null 2>&1; then\n")
             append("  dbus-update-activation-environment --all 2>/dev/null\n")
             append("fi\n")
@@ -1037,7 +1118,9 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
             return ShellResult(-1, "$user cannot read /tmp/zygone-start.sh, so the desktop was not started")
         }
 
-        val userArg = if (user != "root") "--user=$user " else ""
+        // With su -l, the starter itself runs as root and su drops into the account:
+        // running it as the user first would leave su with no password to answer.
+        val userArg = if (user != "root" && !pamRun) "--user=$user " else ""
         val run = Shell.su(
             "${Ds.BIN} --name='$name' ${userArg}run sh /tmp/zygone-start.sh",
             40_000,

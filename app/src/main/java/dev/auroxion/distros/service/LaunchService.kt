@@ -935,7 +935,19 @@ class LaunchService : Service() {
             }
         }
 
-        plan = planEnvFor(name, plan, graphics, prefs, diagVirpipe, virglPath)
+        // zygone's table, applied where the desktop is known: a Wayland compositor is
+        // never handed virpipe. The server stays up for the X11 path.
+        var gfx = graphics
+        if (plan.command != null && plan.label != "XFCE") {
+            val node = runCatching { Ds.guestRenderNode(name) }.getOrDefault(false)
+            val adjusted = dev.auroxion.distros.data.Graphics.forWayland(graphics, node)
+            if (adjusted.resolved != graphics.resolved) {
+                gfx = adjusted
+                Journal.record("renderer for '$name': ${adjusted.resolved.label}", 1, adjusted.why)
+            }
+        }
+
+        plan = planEnvFor(name, plan, gfx, prefs, diagVirpipe, virglPath)
 
         // A graphical session is not a root thing. gnome-shell as root asks logind for
         // a session for uid 0, gets NoSuchUser, its state machine never starts, and the
@@ -1313,7 +1325,7 @@ class LaunchService : Service() {
                         return DesktopOutcome(desktopNote, failure = why)
                     }
                 }
-                val started = DesktopLauncher.start(name, plan, graphics, sandbox)
+                val started = DesktopLauncher.start(name, plan, gfx, sandbox)
                 if (!started.ok) {
                     desktopNote = "Starting the desktop inside the container failed: ${started.output.take(200)}"
                 } else {
@@ -1324,11 +1336,16 @@ class LaunchService : Service() {
                     delay(3_000)
                     val alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
                     val desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
-                    desktopNote = "The app started the compositor itself: ${plan.command}" +
+                    val sessions = runCatching { DesktopLauncher.sessionCount(name) }.getOrNull()
+                    if (sessions != null && (plan.label == "GNOME" || plan.label == "Phosh")) {
+                        desktopNote = "logind in the container reports $sessions session(s) after this launch. " +
+                            (if (sessions == 0) "A Wayland shell with no session is the case gnome-shell refuses; " else "")
+                    }
+                    desktopNote = desktopNote + "The app started the compositor itself: ${plan.command}" +
                         (if (plan.args.isNotBlank()) " ${plan.args}" else "") +
                         " as ${plan.user}, from ${plan.foundBy}. " +
                         (if (alive) "It was still running six seconds later." else "It exited within six seconds.") +
-                        "\nGraphics: ${graphics.line}" +
+                        "\nGraphics: ${gfx.line}" +
                         (if (ownershipNote.isBlank()) "" else "\n$ownershipNote") +
                         "\n$sandboxNote" +
                         (if (desktopLog.isBlank()) "" else "\nIts own log:\n$desktopLog") +
@@ -2228,6 +2245,14 @@ class LaunchService : Service() {
                 return
             }
 
+            // The account comes with the install, not with the first launch: GNOME and
+            // phosh cannot run as root (logind answers NoSuchUser for uid 0), so a
+            // container that has just been given a desktop is given a user to run it
+            // as, in the same step.
+            val account = if (desktop == DesktopInstall.GNOME || desktop == DesktopInstall.PHOSH) {
+                runCatching { DesktopLauncher.ensureDesktopUser(name) }.getOrNull()
+            } else null
+
             // Installed. The probe again, because a package that landed is not the
             // same thing as a session this app can start.
             Registry.deskInstall(state("Installed. Looking for the desktop again", command = plan.command, family = plan.family, detail = (output.lines().takeLast(4) + audioNote).joinToString("\n")))
@@ -2239,7 +2264,8 @@ class LaunchService : Service() {
                 return
             }
             Registry.deskInstall(state("Installed. Starting ${found.label.ifBlank { found.command }}", command = plan.command, family = plan.family, running = false, finished = true,
-                detail = "The probe now finds ${found.command} (${found.foundBy}), so the launch continues into it."))
+                detail = "The probe now finds ${found.command} (${found.foundBy}), so the launch continues into it." +
+                    (if (account != null) " The desktop will run as $account: a Wayland session needs a real account, and logind has no session for root." else "")))
             notify(buildNotification(name, "The desktop is installed; starting it", showActions = false))
             // Continue into the desktop: the same launch path, which starts the
             // session the probe just found.

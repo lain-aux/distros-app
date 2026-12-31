@@ -270,6 +270,44 @@ object Graphics {
      * when it cannot the launch falls back to software and says so rather than
      * quietly doing nothing.
      */
+    /**
+     * The renderer a Wayland desktop may have, from zygone's own table.
+     *
+     * docs/desktops/zygone-desktop's GPU case refuses VirGL for a Wayland desktop in
+     * its own words: "VirGL draws a program, not a Wayland desktop, which turns
+     * black". It uses virpipe only for the X11 path, through Xwayland. Handing a
+     * Wayland compositor virpipe is what a real launch died of: "lost connection to
+     * rendering server on 8 read -1 22".
+     *
+     * So a Wayland desktop gets the phone's own driver when the container has a render
+     * node, and the CPU when it does not. Never virpipe.
+     */
+    fun forWayland(r: Resolution, renderNode: Boolean): Resolution {
+        if (r.resolved != Mode.VirGL) return r
+        return if (renderNode) {
+            Resolution(
+                asked = r.asked,
+                resolved = Mode.Auto,
+                env = emptyList(),
+                why = "the phone's own GPU driver through the container's render node; " +
+                    "zygone refuses VirGL for a Wayland desktop (its own table: \"VirGL draws a program, " +
+                    "not a Wayland desktop, which turns black\"), and virpipe is kept for the X11 path",
+                fellBack = true,
+                needsDroidspacesVirgl = false,
+            )
+        } else {
+            Resolution(
+                asked = r.asked,
+                resolved = Mode.Software,
+                env = env(Mode.Software),
+                why = "the CPU, because this container has no render node and zygone refuses VirGL for a " +
+                    "Wayland desktop (\"VirGL draws a program, not a Wayland desktop, which turns black\")",
+                fellBack = true,
+                needsDroidspacesVirgl = false,
+            )
+        }
+    }
+
     fun resolve(asked: Mode, host: Host, t: Toggles): Resolution {
         val chosen = if (asked == Mode.Auto) auto(host, t) else asked
         val offer = offers(host, t).firstOrNull { it.mode == chosen }
