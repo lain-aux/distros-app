@@ -186,6 +186,8 @@ object DesktopLauncher {
 
     /** What the last launch actually used for a container, for the card. */
     val lastRenderer = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Whether the desktop's account could open the container's DRM nodes. */
+    val lastDriNote = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** The binary a desktop id names, from the recipes: "gnome" -> "gnome-shell". */
     fun recipeBinary(id: String): String? =
@@ -893,6 +895,59 @@ echo "OPEN=${'$'}opened PERMS=${'$'}perms"
      * before the desktop starts: make sure a group with that gid exists, put the
      * desktop user in it, and then prove it by opening the node as that user.
      */
+    /**
+     * Makes the container's DRM nodes openable by the desktop's account.
+     *
+     * Droidspaces mirrors renderD128 as root:droidspaces-gpu 0660 and leaves the
+     * primary nodes as root:root 0600, so a non-root session gets "failed to open
+     * /dev/dri/card1: Permission denied" and, on a vgem node, "egl: failed to create
+     * dri2 screen": no EGL surface, so a nested compositor has no window to put on
+     * zygone's socket.
+     *
+     * card0 IS EXCLUDED ON PURPOSE. card0 is the phone's real display controller
+     * (sprd_drm on this device); handing a container access to it is a way to lose the
+     * screen. Only the nodes a container needs to render - card1 and up, and every
+     * renderD* - are handed to the group.
+     */
+    suspend fun ensureDriAccess(name: String, user: String): String? {
+        if (user == "root") return null
+        val script = """
+for n in /dev/dri/card* /dev/dri/renderD*; do
+  [ -e "${'$'}n" ] || continue
+  case "${'$'}n" in
+    /dev/dri/card0) echo "SKIP=${'$'}n"; continue ;;
+  esac
+  gname=droidspaces-gpu
+  getent group "${'$'}gname" >/dev/null 2>&1 || addgroup "${'$'}gname" 2>/dev/null || groupadd "${'$'}gname" 2>/dev/null
+  chown root:"${'$'}gname" "${'$'}n" 2>/dev/null
+  chmod 0660 "${'$'}n" 2>/dev/null
+  addgroup "$user" "${'$'}gname" 2>/dev/null || usermod -aG "${'$'}gname" "$user" 2>/dev/null || true
+  opened=${'$'}(su "$user" -c "exec 3<>${'$'}n && echo yes" 2>/dev/null)
+  echo "NODE=${'$'}n OPEN=${'$'}opened"
+done
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = runCatching {
+            Shell.su("${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d | sh'", 40_000).output
+        }.getOrDefault("")
+        val nodes = out.lines().map { it.trim() }.filter { it.startsWith("NODE=") }
+        if (nodes.isEmpty()) {
+            Journal.record("DRM access for '$name' as $user", 0, "no DRM nodes to hand over")
+            return null
+        }
+        val bad = nodes.filterNot { it.contains("OPEN=yes") }
+        val line = if (bad.isEmpty()) {
+            "$user can open " + nodes.joinToString(", ") { it.substringAfter("NODE=").substringBefore(" OPEN=") } +
+                " (root:droidspaces-gpu 0660; card0 is left alone, it is the phone's own display controller)"
+        } else {
+            "$user still cannot open " + bad.joinToString(", ") { it.substringAfter("NODE=").substringBefore(" OPEN=") } +
+                ", even after handing them to droidspaces-gpu"
+        }
+        Journal.record("DRM access for '$name' as $user", if (bad.isEmpty()) 0 else 1, line)
+        lastDriNote[name] = line
+        return line
+    }
+
     suspend fun ensureGpuAccess(name: String, user: String): String? {
         if (user == "root") return null
         val script = """
@@ -1020,6 +1075,8 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
         // get virpipe, whatever the container's own enable_virgl says: virpipe is what
         // made the devkit fail to create its window ("egl: failed to create dri2
         // screen"), and the node is the path that works.
+        // The nodes have to be openable before anything tries to open them.
+        if (plan.label != "XFCE") runCatching { ensureDriAccess(name, user) }
         val gfx = if (renderNodes > 0 && plan.label != "XFCE") {
             Graphics.forRenderNode(graphics ?: Graphics.resolve(Graphics.Mode.Auto, Graphics.Host(), Graphics.Toggles()))
         } else graphics
