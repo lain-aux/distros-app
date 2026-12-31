@@ -774,7 +774,13 @@ class LaunchService : Service() {
                     // after it ("Container 'phosh' is not running or invalid", repeated
                     // for every check) is downstream of this one fact, and it buried it.
                     val containerLog = runCatching { Ds.logTail(name, 20) }.getOrDefault("")
+                    // The reason the session never came up, when its own log has one:
+                    // that belongs before the timeout, not after it.
+                    val diagnosis = runCatching { DesktopLauncher.diagnosis(name) }.getOrNull()
                     val reason = buildString {
+                        if (diagnosis != null) {
+                            append(diagnosis).append("\n\n")
+                        }
                         append(
                             if (stillRunning) "The container is running but no desktop appeared in ${DESKTOP_TIMEOUT_MS / 1000} seconds."
                             else "The container is not running: Droidspaces reports no container called '$name', so nothing could start a desktop in it."
@@ -931,7 +937,29 @@ class LaunchService : Service() {
 
         plan = planEnvFor(name, plan, graphics, prefs, diagVirpipe, virglPath)
 
-        var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote, unitNote)
+        // A graphical session is not a root thing. gnome-shell as root asks logind for
+        // a session for uid 0, gets NoSuchUser, its state machine never starts, and the
+        // shell sits there with no window while zygone waits: that is the launch that
+        // looked like a graphics failure and was an account problem. phosh is in front
+        // of the same wall, so both run as a real account, created if the image has
+        // none. DESKTOP_USER is set as well, which is the variable zygone's own
+        // helpers read.
+        var accountNote = ""
+        if (plan.command != null && (plan.label == "GNOME" || plan.label == "Phosh")) {
+            val account = runCatching { DesktopLauncher.ensureDesktopUser(name) }.getOrNull()
+            if (account != null) {
+                if (plan.user != account) {
+                    accountNote = "${plan.label} runs as $account, not ${plan.user}: a Wayland session needs a " +
+                        "real account, and as root the shell cannot get a logind session."
+                }
+                plan = plan.copy(user = account, env = plan.env + ("DESKTOP_USER" to account))
+            } else {
+                accountNote = "${plan.label} is still set to run as ${plan.user} because no account could be " +
+                    "made in the container, and a shell that runs as root will not get a logind session."
+            }
+        }
+
+        var desktopNote = listOf(gpuNote, virglNote, serverNote.orEmpty(), daemonNote, unitNote, accountNote)
             .filter { it.isNotBlank() }.joinToString(" ")
 
         // The container's own unit, asked what it is doing rather than assumed from
@@ -957,8 +985,13 @@ class LaunchService : Service() {
                     1,
                     "not started: it runs something else. ExecStart says: " + unitExec.lines().first().trim(),
                 )
+                val enabledNow = runCatching { Ds.unitEnabled(name, unit) }.getOrDefault(false)
                 unitNote = (unitNote + " The container has its own $unit, and it was not started because it does not run " +
-                    "this desktop: it runs " + unitExec.lines().first().trim() + ".").trim()
+                    "this desktop: it runs " + unitExec.lines().first().trim() + "." +
+                    if (enabledNow) " It is enabled, so systemd starts it at every boot and it will keep failing until it is " +
+                        "disabled. That is his container, so the app does not touch it: `systemctl disable --now $unit` " +
+                        "inside $name stops it for good."
+                    else "").trim()
                 useUnit = false
             }
         }

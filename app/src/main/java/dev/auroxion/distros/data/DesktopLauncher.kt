@@ -188,6 +188,74 @@ object DesktopLauncher {
     fun recipeBinary(id: String): String? =
         RECIPES.firstOrNull { it.id == id }?.path?.substringAfterLast('/')
 
+    /**
+     * The account a graphical session has to run as, created if the image has none.
+     *
+     * GNOME cannot run as root: gnome-shell asks logind for a session for uid 0 and
+     * gets NoSuchUser, its state machine never starts, and the shell comes up with
+     * no window at all while zygone waits for a desktop that will never connect.
+     * phosh is in front of the same wall. So the session runs as a real account:
+     * an existing one if the image has one, else one made here with the Android
+     * groups a container needs (aid_inet for sockets, droidspaces-gpu when the
+     * image has that group).
+     */
+    suspend fun ensureDesktopUser(name: String): String? {
+        val accounts = runCatching { DesktopAccountProbe.read(name) }.getOrNull()
+        val real = accounts?.regular
+            ?.filter { it.shell.isNotBlank() && !it.shell.contains("nologin") && !it.shell.endsWith("/false") }
+            ?.sortedBy { it.uid }
+            .orEmpty()
+        val existing = real.firstOrNull { it.ownsFiles } ?: real.firstOrNull()
+        if (existing != null) {
+            Journal.record("desktop account in '$name'", 0, "using the image's own ${existing.name} (uid ${existing.uid})")
+            return existing.name
+        }
+        val groups = listOf("aid_inet", "aid_net_raw", "droidspaces-gpu").filter { g ->
+            Shell.su("${Ds.BIN} --name='$name' run 'getent group $g >/dev/null 2>&1 && echo yes'", 20_000)
+                .output.contains("yes")
+        }
+        val g = if (groups.isEmpty()) "" else "-G " + groups.joinToString(",")
+        // useradd on the Debian/Arch/Fedora side, adduser on Alpine and BusyBox. Both
+        // are tried rather than one guessed from the container's name.
+        val script = "id -u distros >/dev/null 2>&1 || useradd -m -s /bin/bash $g distros 2>&1 || " +
+            "adduser -D -s /bin/sh $g distros 2>&1; id -u distros 2>/dev/null; getent passwd distros | cut -d: -f6"
+        val out = Shell.su("${Ds.BIN} --name='$name' run '$script'", 60_000).output
+        val made = out.lines().any { it.trim().toIntOrNull() != null }
+        Journal.record(
+            "desktop account in '$name'",
+            if (made) 0 else 1,
+            if (made) "created distros" + (if (groups.isEmpty()) "" else " in groups " + groups.joinToString(","))
+            else "could not create an account: " + out.take(300),
+        )
+        return if (made) "distros" else null
+    }
+
+    /**
+     * The one line in the desktop's log that explains a session that started and
+     * drew nothing, when there is one.
+     *
+     * gnome-shell as root logs "Could not get a proxy for user 0 ... User ID 0 is not
+     * logged in or lingering" and then "Failed to start state machine", and stays
+     * alive: nothing exits, so the launch reports a timeout while the reason sits in
+     * the log. This reads it.
+     */
+    suspend fun diagnosis(name: String): String? {
+        val log = runCatching { logTail(name, 200) }.getOrDefault("")
+        if (log.isBlank()) return null
+        val lines = log.lines()
+        val logind = lines.firstOrNull { it.contains("NoSuchUser") || it.contains("is not logged in or lingering") }
+        val machine = lines.firstOrNull { it.contains("Failed to start state machine") }
+        if (logind == null && machine == null) return null
+        val uid = Regex("user ([0-9]+)").find(logind ?: "")?.groupValues?.get(1)
+        return "The session started but could not get a logind session" +
+            (if (uid != null) " for uid $uid" else "") +
+            (if (uid == "0") ", which is root" else "") +
+            ", so it never finished coming up and no window reached zygone." +
+            (if (logind != null) "\n\nThe shell said: " + logind.trim() else "") +
+            (if (machine != null) "\n" + machine.trim() else "") +
+            "\n\nA Wayland session needs a real user account; GNOME and phosh do not work as root."
+    }
+
     suspend fun units(name: String): List<String> =
         Shell.su("${Ds.BIN} --name='$name' run 'ls /etc/systemd/system/zygone-* 2>/dev/null'", 25_000)
             .output.lines()
