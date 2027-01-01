@@ -307,6 +307,36 @@ object Graphics {
         fellBack = r.resolved != Mode.Software,
     )
 
+    /**
+     * The one place a launch's renderer is decided.
+     *
+     * Two functions used to decide it, one after the other: the launch resolved a
+     * mode ("asked VirGL, using VirGL") and then, once the container was up, the
+     * render-node test replaced it ("renderer for 'arch': Software ... No driver
+     * override and no VirGL"). The card printed both, in the same launch, and they
+     * contradicted each other: one of them was lying to him.
+     *
+     * The rule is one rule. A launch that resolved VirGL and can see a VirGL socket
+     * in the container gets VirGL, render node or not: the node being present is a
+     * fact about the container, not a reason to throw away the mode that was asked
+     * for and that a client in that same container has been able to use. Only a
+     * launch that is not going to VirGL falls to the render node, and only when the
+     * container has one.
+     */
+    fun forContainer(r: Resolution, hasRenderNode: Boolean, virglSocket: String?): Resolution {
+        if (r.resolved == Mode.VirGL && virglSocket != null) {
+            val w = forWayland(r, virglSocket)
+            return w.copy(
+                why = w.why + (if (hasRenderNode)
+                    ". The container also has a DRM render node; this launch does not use it, because VirGL was " +
+                        "resolved and its server is listening"
+                else ""),
+            )
+        }
+        if (hasRenderNode) return forRenderNode(r)
+        return forWayland(r, virglSocket)
+    }
+
     /** The compositor's own words when it could not use the rendering server. */
     fun looksLikeRenderFailure(log: String): Boolean =
         log.contains("lost connection to rendering server", ignoreCase = true) ||

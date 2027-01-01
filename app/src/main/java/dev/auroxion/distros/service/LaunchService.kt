@@ -65,11 +65,34 @@ class LaunchService : Service() {
     /** Containers whose compositor this process started and has not stopped. */
     private val startedDesktopFor = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
+    /**
+     * Whether Android ended this service while a launch was still running.
+     *
+     * A destroyed service is not a broken container. Every check that runs after
+     * this is set reports "unknown", never "missing" or "the wrong user": his 19:49
+     * dump has the launch service destroyed at 19:51:12 and, in the same second,
+     * "no mutter-devkit binary in the container" and "the wrapper reports uid
+     * unknown" - both read off a container that had been torn down under them,
+     * after the identical checks found /usr/lib/mutter-devkit and uid 1000 at 17:14.
+     */
+    @Volatile private var destroyed = false
+
+    /** Set just before this service stops itself, so onDestroy can say which it was. */
+    @Volatile private var stoppedByUs = false
+
+    /** Held for the length of a launch: a wait on a container must not be suspended. */
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+
+    /** Samples what Android thinks of this process, and says so when it changes. */
+    private var stateWatch: Job? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         DistrosApp.createChannels(this)
+        // The first line of the next dump's answer to "who ended the launch".
+        Journal.record("the launch service was created", 0, stateLine())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -261,6 +284,8 @@ class LaunchService : Service() {
         val replaceDesktop = intent.getBooleanExtra(EXTRA_REPLACE_DESKTOP, false)
 
         startForeground(NOTIFICATION_ID, buildNotification(name, "Starting", showActions = false))
+        holdWakeLock()
+        watchProcessState(name)
 
         job = scope.launch {
             try {
@@ -898,7 +923,11 @@ class LaunchService : Service() {
             } catch (t: Throwable) {
                 failed(name, Registry.launches.value[name]?.stage ?: LaunchStage.Preflight, Reasons.describe(t))
             } finally {
+                stateWatch?.cancel()
+                stateWatch = null
+                releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_DETACH)
+                stoppedByUs = true
                 stopSelf()
             }
         }
@@ -998,15 +1027,20 @@ class LaunchService : Service() {
                 Shell.su("${Ds.BIN} --name='$name' run 'test -e /dev/kgsl-3d0 && echo yes || echo no'", 20_000)
                     .output.contains("yes")
             }.getOrDefault(false)
-            val adjusted = if (node) {
-                dev.auroxion.distros.data.Graphics.forRenderNode(graphics)
-            } else {
-                dev.auroxion.distros.data.Graphics.forWayland(graphics, socketProbe)
-            }
-            if (adjusted.resolved != graphics.resolved) {
-                gfx = adjusted
-                Journal.record("renderer for '$name': ${adjusted.resolved.label}", 1, adjusted.why)
-            }
+            // One decision, one line. The mode was resolved before the container
+            // was up, so this is where the container's own facts (a render node, a
+            // listening VirGL socket) are applied - once, by Graphics.forContainer -
+            // and the line below is the only place a launch says what it draws with.
+            val decided = dev.auroxion.distros.data.Graphics.forContainer(graphics, node, socketProbe)
+            gfx = decided
+            Journal.record(
+                "renderer for '$name': using ${decided.resolved.label}",
+                if (decided.fellBack) 1 else 0,
+                decided.why + " · environment: " +
+                    decided.env.joinToString(" ") { "${it.first}=${it.second}" }.ifBlank { "none" } +
+                    " · the container has a DRM render node: " + (if (node) "yes" else "no") +
+                    ", a VirGL socket in it: " + (socketProbe ?: "none"),
+            )
             // Droidspaces' own switch is what puts GALLIUM_DRIVER=virpipe in the
             // container's environment, so it is turned off where the container allows
             // it. It is read when the container starts, so a running container keeps
@@ -1395,7 +1429,18 @@ class LaunchService : Service() {
                     Journal.record(
                         "connect as '${plan.user}' to zygone's display socket for '$name'",
                         if (zyConnect.ok == true) 0 else 1,
-                        zyConnect.note,
+                        // zygone reads the peer's PID namespace after it accepts, and
+                        // this helper exits as soon as connect() returns. A peer that
+                        // is already gone has namespace 0, and zygone writes "refused
+                        // pid N: its PID namespace 0 is not the one shown, 0" - a
+                        // refusal this test itself causes, not the desktop being kept
+                        // out. Said here so that line is never read as evidence about
+                        // the devkit.
+                        zyConnect.note + (if (zyConnect.ok == true)
+                            " A bare connect is not admission: zygone reads the peer's PID namespace after it " +
+                                "accepts, and this helper has already exited by then, so zygone's log records a " +
+                                "refusal for a pid that is gone. That line is this test, not the desktop."
+                        else ""),
                     )
                     if (zyConnect.ok == false) {
                         return DesktopOutcome(
@@ -1435,13 +1480,23 @@ class LaunchService : Service() {
                     LaunchState(name, LaunchStage.Desktop, "Starting ${plan.command} as ${plan.user}, from ${plan.foundBy}")
                 )
                 notify(buildNotification(name, "Starting the desktop inside the container", showActions = false))
-                val uid = runCatching { DesktopLauncher.effectiveUid(name, plan.user) }.getOrDefault("")
+                if (unwatched(name, "desktop user")) return DesktopOutcome(desktopNote, stop = true)
+                val uidAnswer = runCatching { DesktopLauncher.effectiveUidAnswer(name, plan.user) }.getOrNull()
+                val uid = uidAnswer?.value.orEmpty()
+                // Three answers, not two: as asked, a real wrong uid, and no answer at
+                // all. The last one used to be reported as "the wrapper reports uid
+                // unknown ... the switch did not take", which reads as a fault in the
+                // account when the container had simply stopped answering.
                 Journal.record(
-                    "desktop user: asked for ${plan.user}, the wrapper reports uid ${uid.ifBlank { "unknown" }}",
+                    "desktop user: asked for ${plan.user}, the container reports uid ${uid.ifBlank { "unknown" }}",
                     0,
-                    if (plan.user != "root" && uid != "0" && uid.isNotBlank()) "as asked"
-                    else if (plan.user != "root") "the switch did not take: it runs as uid ${uid.ifBlank { "unknown" }}"
-                    else "",
+                    when {
+                        plan.user == "root" -> ""
+                        uidAnswer == null || !uidAnswer.answered ->
+                            "unknown: the container did not answer, so whether the user switch took is not established"
+                        uid == "0" -> "the switch did not take: it runs as uid 0"
+                        else -> "as asked"
+                    },
                 )
                 if (plan.user != "root" && uid == "0") {
                     desktopNote = "The app asked for ${plan.user} but the desktop runs as root (uid 0); " +
@@ -1486,29 +1541,63 @@ class LaunchService : Service() {
                     if (lib.failed) return DesktopOutcome("", failure = lib.note)
                     desktopNote = listOf(desktopNote, lib.note).filter { it.isNotBlank() }.joinToString(" ")
                 }
-                if (plan.args.contains("--devkit")) {
-                    val devkit = runCatching { DesktopLauncher.devkitPath(name) }.getOrNull()
-                    Journal.record(
-                        "mutter devkit in '$name'",
-                        if (devkit != null) 0 else 1,
-                        devkit ?: "no mutter-devkit binary in the container",
-                    )
-                    if (devkit == null) {
-                        // Not a warning to log and step past. gnome-shell --devkit with
-                        // no devkit runs a shell that never makes a window, and says so
-                        // only in a libmutter warning inside the session bus: the launch
-                        // looks like a desktop that started and drew nothing.
-                        val pkg = runCatching { DesktopLauncher.devkitPackage(name) }.getOrNull()
-                        val why = "GNOME's nested shell on this image is the mutter devkit, and the devkit binary is not " +
-                            "in the container. gnome-shell looked for /usr/lib/mutter-devkit; the app looked for " +
-                            "/usr/libexec/mutter-devkit, /usr/lib/mutter-devkit, /usr/lib/mutter-devkit/mutter-devkit, " +
-                            "/usr/bin/mutter-devkit and mutter-devkit on PATH, and found none of them. " +
-                            (if (pkg != null) "Install $pkg and launch again."
-                            else "This image's family is not one the app knows a devkit package for, so the package has to be found by hand: the shell needs the file at /usr/lib/mutter-devkit.")
-                        Journal.record("mutter devkit missing in '$name'", 1, why)
-                        return DesktopOutcome(desktopNote, failure = why)
+                // mutter on a vgem render node is mutter drawing on a device that cannot
+                // accelerate: his 21:04 log has "Added device '/dev/dri/renderD128' (vgem)",
+                // "GPU /dev/dri/renderD128 selected as primary" and then llvmpipe for every
+                // pixel. On a VirGL launch for GNOME the node is hidden from mutter, so its
+                // headless backend takes the surfaceless renderer the same container has
+                // already been measured on with virpipe. The graphics environment is not
+                // touched: this only decides which device mutter sees.
+                if (gfx.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL &&
+                    (plan.label == "GNOME" || plan.command?.contains("gnome-shell") == true)
+                ) {
+                    val vgem = runCatching { DesktopLauncher.ignoreVgemForMutter(name) }.getOrNull()
+                    if (!vgem.isNullOrBlank()) {
+                        desktopNote = (if (desktopNote.isBlank()) "" else desktopNote + " ") + vgem + "."
                     }
                 }
+                if (plan.args.contains("--devkit")) {
+                    val devkit = runCatching { DesktopLauncher.devkit(name) }.getOrNull()
+                    when {
+                        devkit?.path != null ->
+                            Journal.record("mutter devkit in '$name'", 0, devkit.path)
+                        // No answer is not a missing package. A launch that was torn
+                        // down under the check used to report "no mutter-devkit binary
+                        // in the container" and send him after a package that was
+                        // there all along (the same check found /usr/lib/mutter-devkit
+                        // at 17:14).
+                        devkit == null || !devkit.answered -> {
+                            Journal.record(
+                                "mutter devkit in '$name': unknown",
+                                0,
+                                if (destroyed)
+                                    "the launch service was destroyed while this launch was running, so the container's own " +
+                                        "state could not be read. Nothing here says the devkit is missing."
+                                else
+                                    "the container did not answer the check, so whether the devkit is there is not established. " +
+                                        "Nothing here says it is missing.",
+                            )
+                            desktopNote = (desktopNote + " The mutter devkit could not be checked: the container did not " +
+                                "answer, so this launch does not say it is missing.").trim()
+                        }
+                        else -> {
+                            // Not a warning to log and step past. gnome-shell --devkit with
+                            // no devkit runs a shell that never makes a window, and says so
+                            // only in a libmutter warning inside the session bus: the launch
+                            // looks like a desktop that started and drew nothing.
+                            val pkg = runCatching { DesktopLauncher.devkitPackage(name) }.getOrNull()
+                            val why = "GNOME's nested shell on this image is the mutter devkit, and the devkit binary is not " +
+                                "in the container. gnome-shell looked for /usr/lib/mutter-devkit; the app looked for " +
+                                "/usr/libexec/mutter-devkit, /usr/lib/mutter-devkit, /usr/lib/mutter-devkit/mutter-devkit, " +
+                                "/usr/bin/mutter-devkit and mutter-devkit on PATH, and found none of them. " +
+                                (if (pkg != null) "Install $pkg and launch again."
+                                else "This image's family is not one the app knows a devkit package for, so the package has to be found by hand: the shell needs the file at /usr/lib/mutter-devkit.")
+                            Journal.record("mutter devkit missing in '$name'", 1, why)
+                            return DesktopOutcome(desktopNote, failure = why)
+                        }
+                    }
+                }
+                if (unwatched(name, "starting the desktop")) return DesktopOutcome(desktopNote, stop = true)
                 var started = DesktopLauncher.start(name, plan, gfx, sandbox)
                 if (started.ok) startedDesktopFor.add(name)
                 if (!started.ok) {
@@ -1586,7 +1675,11 @@ class LaunchService : Service() {
                         )
                     }
                     val mutterSaid = runCatching { DesktopLauncher.rendererEvidence(name) }.getOrNull()
-                    val probed = if (alive) runCatching { DesktopLauncher.probeRenderer(name) }.getOrNull() else null
+                    // Read as the desktop's own account: the client that draws is the
+                    // one whose renderer matters, and eglinfo as root is not that client.
+                    val probed = if (alive) {
+                        runCatching { DesktopLauncher.probeRenderer(name, plan.user) }.getOrNull()
+                    } else null
                     val rendererSaid = buildString {
                         if (used != null) append("renderer asked for: $used. ")
                         if (!mutterSaid.isNullOrBlank()) append("mutter itself: $mutterSaid. ")
@@ -2154,15 +2247,17 @@ class LaunchService : Service() {
             l.contains("virgl") || l.contains("virpipe") || l.contains("llvmpipe") ||
                 l.contains("swrast") || l.contains("renderer") || l.contains("egl")
         }.take(6)
-        if (hits.isEmpty()) return
-        val gpu = hits.any { it.lowercase().contains("virgl") || it.lowercase().contains("virpipe") }
-        Journal.record(
-            "renderer for '$name'",
-            0,
-            (if (gpu) "the desktop's log names virpipe/virgl: the GPU answered through the software EGL device"
-            else "the desktop's log names no virpipe/virgl line: mesa most likely answered with llvmpipe (CPU)") +
-                "\n" + hits.joinToString("\n").take(600),
-        )
+        // What the session's own GL client reported, when it was asked. "Most likely
+        // llvmpipe" is a guess, and the card is not the place for one: either a client
+        // named the renderer or nothing did.
+        val measured = DesktopLauncher.lastRendererSaid[name]
+        val said = when {
+            !measured.isNullOrBlank() -> "a GL client in that session reads: " + measured
+            hits.isNotEmpty() -> "the desktop's own log, on renderers: " + hits.joinToString("\n").take(600)
+            else -> "nothing in this session named a renderer, so which driver answered is not established"
+        }
+        if (hits.isEmpty() && measured.isNullOrBlank()) return
+        Journal.record("renderer for '$name'", 0, said)
     }
 
     private suspend fun journalGraphics(
@@ -2176,7 +2271,12 @@ class LaunchService : Service() {
                 dev.auroxion.distros.data.VirglServer.SOCKET + " (pid " + server.pid.ifBlank { "unknown" } + ")"
         else graphics.why
         Journal.record(
-            "graphics for '$name': asked ${graphics.asked.label}, using ${graphics.resolved.label}",
+            // What was asked for, and the environment that answer carries. It does not
+            // say what the launch draws with: the container is not up yet, so its
+            // render node and its VirGL socket are not known. That one line is
+            // written after they have been read ("renderer for '<name>': using ..."),
+            // so the two can never disagree about the same launch.
+            "graphics for '$name': asked ${graphics.asked.label}, resolved to ${graphics.resolved.label}",
             if (graphics.fellBack) 1 else 0,
             whyNow + " · phone: " + host.summary +
                 " · socket: " + dev.auroxion.distros.data.VirglServer.SOCKET +
@@ -2600,6 +2700,119 @@ class LaunchService : Service() {
         runCatching { NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification) }
     }
 
+    /**
+     * What Android thinks of this process right now, in one line.
+     *
+     * This exists because a launch ended with "the launch service was destroyed"
+     * and the log had nothing to say about why: not whether the process still
+     * counted as a foreground service, not whether the screen was on, not whether
+     * the phone was in Doze or in battery saver. Every one of those is readable, so
+     * it is read and written down instead of guessed at afterwards.
+     */
+    private fun stateLine(): String {
+        val info = android.app.ActivityManager.RunningAppProcessInfo()
+        runCatching { android.app.ActivityManager.getMyMemoryState(info) }
+        val pm = runCatching { getSystemService(android.os.PowerManager::class.java) }.getOrNull()
+        val screen = if (pm?.isInteractive == true) "on" else "off"
+        return "importance " + importanceName(info.importance) +
+            " (last trim level " + trimName(info.lastTrimLevel) + ")" +
+            " · screen " + screen +
+            " · doze " + (if (pm?.isDeviceIdleMode == true) "yes" else "no") +
+            " · power save " + (if (pm?.isPowerSaveMode == true) "yes" else "no")
+    }
+
+    private fun importanceName(importance: Int): String = when (importance) {
+        android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND -> "foreground"
+        android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE -> "foreground service"
+        android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE -> "visible"
+        android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE -> "perceptible"
+        android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_TOP_SLEEPING -> "top sleeping"
+        android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED -> "cached (no longer treated as a foreground service)"
+        android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_EMPTY -> "empty"
+        else -> "importance $importance"
+    }
+
+    private fun trimName(level: Int): String = when (level) {
+        android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> "complete"
+        android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE -> "moderate"
+        android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> "background"
+        android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> "ui hidden"
+        android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> "running critical"
+        android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> "running low"
+        android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> "running moderate"
+        else -> "$level"
+    }
+
+    /**
+     * Holds the CPU awake for the length of a launch.
+     *
+     * The launch waits on a container over minutes, and a phone whose screen goes
+     * off suspends the processor. A wait that is suspended is not a wait that
+     * finished, and the app cannot tell the two apart afterwards. Bounded to half an
+     * hour, and released in the launch's own finally.
+     */
+    private fun holdWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = runCatching { getSystemService(android.os.PowerManager::class.java) }.getOrNull() ?: return
+        wakeLock = runCatching {
+            pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "distros:launch").apply {
+                setReferenceCounted(false)
+                acquire(30 * 60 * 1000L)
+            }
+        }.getOrNull()
+        Journal.record(
+            "the launch service holds the CPU awake",
+            0,
+            "a partial wake lock for up to 30 minutes, so a launch waiting on the container is not suspended with the screen: " +
+                stateLine(),
+        )
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
+    }
+
+    /**
+     * Writes down what Android thinks of this process while a launch runs, and only
+     * when that changes: one line per change, so the log stays readable and the
+     * moment the service stopped counting as a foreground service is still in it.
+     */
+    private fun watchProcessState(name: String) {
+        stateWatch?.cancel()
+        stateWatch = scope.launch {
+            var last = ""
+            while (true) {
+                val now = stateLine()
+                if (now != last) {
+                    Journal.record("the launch service for '$name'", 0, now)
+                    last = now
+                }
+                delay(10_000)
+            }
+        }
+    }
+
+    /**
+     * A launch that is no longer watched must not draw conclusions.
+     *
+     * Returns true when the service has been destroyed under this launch, after
+     * writing the one line that says so. The caller stops there: whatever it was
+     * about to ask needs a container that answers, and a container whose checks
+     * came back empty after the service died is not a container with a missing
+     * package or a wrong account.
+     */
+    private suspend fun unwatched(name: String, what: String): Boolean {
+        if (!destroyed) return false
+        Journal.record(
+            "$what in '$name': unknown",
+            0,
+            "the launch service was destroyed while this launch was running, so this was not asked and nothing is " +
+                "concluded from it. The container's own state is unknown here, not broken.",
+        )
+        return true
+    }
+
     private fun buildNotification(name: String, line: String, showActions: Boolean): Notification {
         val open = PendingIntent.getActivity(
             this,
@@ -2644,7 +2857,45 @@ class LaunchService : Service() {
      * holds the last stage, which is exactly how a screen ends up saying "Starting..."
      * for a container Droidspaces never brought up.
      */
+    /**
+     * Android takes the app out of recents. It is one of the ways a launch has lost
+     * its service with nothing else to show for it, so it is written down rather
+     * than left to be guessed at later. The service itself keeps running.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Journal.record(
+            "the app's task was removed from recents",
+            0,
+            "the launch service keeps running · " + stateLine(),
+        )
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            Journal.record("Android trimmed this app's memory", 0, trimName(level) + " · " + stateLine())
+        }
+        super.onTrimMemory(level)
+    }
+
+    override fun onLowMemory() {
+        Journal.record("Android reported low memory", 0, stateLine())
+        super.onLowMemory()
+    }
+
     override fun onDestroy() {
+        // From here on, every check this launch would run is reported as unknown
+        // rather than as a missing dependency or a wrong account. Set first, before
+        // anything below can take time.
+        destroyed = true
+        Journal.record(
+            "the launch service was destroyed",
+            0,
+            (if (stoppedByUs) "after the launch finished (this service stopped itself)"
+            else "by the system or another component, not by this launch") +
+                " · " + stateLine() +
+                " · a launch is still running in this process: " + (job?.isActive == true),
+        )
         // Android ending this service is not the desktop failing. The compositor is
         // started detached and keeps running - his dump has the service destroyed one
         // second after gnome-shell started, and the shell then running for minutes - so
@@ -2678,7 +2929,11 @@ class LaunchService : Service() {
             Journal.record(
                 "launch for '$name' was stopped before it finished",
                 1,
-                "the launch service was destroyed at stage ${state.stage.label}: ${state.detail}",
+                "the launch service was destroyed at stage ${state.stage.label}: ${state.detail}" +
+                    (if (job?.isActive == true)
+                        ". The launch itself is still running in this process and will write its own result; nothing " +
+                            "it asks after this point is reported as a missing dependency or a wrong account"
+                    else ". Nothing is running it any more."),
             )
             Registry.fail(
                 name,
@@ -2686,7 +2941,16 @@ class LaunchService : Service() {
                     "${state.stage.label}). Whatever it had started may still be running: open the container's screen to see its state before starting again.",
             )
         }
-        scope.cancel()
+        // A launch in flight is not abandoned because Android ended the service. He
+        // asked for a desktop, the container's own start is already detached, and the
+        // job is the only thing that can still start it - so it runs to the end and
+        // writes its own result. Only an idle service is torn down here.
+        if (job?.isActive != true) {
+            stateWatch?.cancel()
+            stateWatch = null
+            releaseWakeLock()
+            scope.cancel()
+        }
         super.onDestroy()
     }
 

@@ -222,27 +222,59 @@ object VirglServer {
      *
      * Read from /proc, not from the server's log. The log is block-buffered when it
      * is redirected to a file, so counting its lines answered "nothing happened" all
-     * day while six clients were connected. With one forked child per client a child
-     * is a client, and a child holding /dev/mali0 is a client with a context on the
-     * Mali. "3 clients, 3 with a Mali context" is a desktop rendering on the GPU;
-     * "1 client, 0 with a Mali context" is something connected and nothing drawing,
-     * which is the state that went unnoticed all day.
+     * day while six clients were connected.
+     *
+     * Two shapes, and the count has to be right in both. With --multi-clients the
+     * server forks a child per client, so a child is a client and a child holding
+     * /dev/mali0 is a client drawing on the Mali. This app runs it with --no-fork,
+     * where there are no children at all: counting children there answered "0
+     * client(s)" for ever, whatever was connected. In that shape the server holds
+     * every accepted socket itself, so a connected unix socket in its fd table is a
+     * client, and /dev/mali0 in the same table is a context open in the server.
+     *
+     * "1 client(s), 0 with a Mali context" is something connected and nothing
+     * drawing, which is the state that went unnoticed all day; a client with a Mali
+     * context is a desktop drawing on the GPU.
      */
     suspend fun clients(): String {
         val script = """
 sp=${'$'}(pgrep -f '$MATCH' | head -n 1)
 if [ -z "${'$'}sp" ]; then echo "no server is running"; exit 0; fi
-kids=0
-ctx=0
+# The server and any process it forked for a client. With --multi-clients a child
+# is a client; with --no-fork there are no children and the server itself holds
+# every accepted socket, which is the case this app runs.
+tree="${'$'}sp"
 for d in /proc/[0-9]*; do
   p=${'$'}{d#/proc/}
   [ "${'$'}p" = "${'$'}sp" ] && continue
   pp=${'$'}(awk '/^PPid:/{print ${'$'}2}' "${'$'}d/status" 2>/dev/null)
-  [ "${'$'}pp" = "${'$'}sp" ] || continue
-  kids=${'$'}((kids+1))
-  if ls -l "${'$'}d/fd" 2>/dev/null | grep -q 'mali0'; then ctx=${'$'}((ctx+1)); fi
+  [ "${'$'}pp" = "${'$'}sp" ] && tree="${'$'}tree ${'$'}p"
 done
-echo "${'$'}kids client(s), ${'$'}ctx with a Mali context"
+kids=0
+mali=0
+socks=""
+for p in ${'$'}tree; do
+  if [ "${'$'}p" != "${'$'}sp" ]; then
+    kids=${'$'}((kids+1))
+    if ls -l "${'$'}/proc/${'$'}p/fd" 2>/dev/null | grep -q 'mali0'; then mali=${'$'}((mali+1)); fi
+  else
+    if ls -l "${'$'}/proc/${'$'}p/fd" 2>/dev/null | grep -q 'mali0'; then mali=${'$'}((mali+1)); fi
+  fi
+  socks="${'$'}socks ${'$'}(ls -l "/proc/${'$'}p/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p')"
+done
+# A connected unix socket is a client the server is serving right now; the
+# listening socket is not. /proc/net/unix: field 6 is the state, 7 the inode.
+connected=0
+for i in ${'$'}socks; do
+  st=${'$'}(awk -v i="${'$'}i" '${'$'}7 == i {print ${'$'}6; exit}' /proc/net/unix 2>/dev/null)
+  [ "${'$'}st" = "03" ] && connected=${'$'}((connected+1))
+done
+if [ "${'$'}kids" -gt 0 ]; then
+  echo "${'$'}kids client(s), ${'$'}mali with a Mali context"
+else
+  echo "${'$'}connected client(s), ${'$'}mali with a Mali context"
+  echo "(one server process: --no-fork, so a Mali context belongs to the server rather than to one client)"
+fi
 """
         val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
         val out = runCatching {
@@ -252,7 +284,7 @@ echo "${'$'}kids client(s), ${'$'}ctx with a Mali context"
                 25_000,
             ).output
         }.getOrDefault("")
-        return out.lines().map { it.trim() }.filter { it.isNotBlank() }.lastOrNull().orEmpty()
+        return out.lines().map { it.trim() }.filter { it.isNotBlank() }.joinToString(" · ")
     }
 
     /**
@@ -723,6 +755,17 @@ if egl.eglMakeCurrent(ctypes.c_void_p(dpy), ctypes.c_void_p(0), ctypes.c_void_p(
     say("eglMakeCurrent ok (surfaceless)")
 else:
     say("eglMakeCurrent failed, eglGetError=0x%x" % egl.eglGetError())
+# The strings the driver itself reports. A context that was created is not an
+# answer: llvmpipe and virpipe both make one. GL_RENDERER is the answer.
+try:
+    gles = ctypes.CDLL("libGLESv2.so.2")
+    gles.glGetString.restype = ctypes.c_char_p
+    gles.glGetString.argtypes = [ctypes.c_uint]
+    for label, q in (("glvendor", 0x1F00), ("glrenderer", 0x1F01), ("glversion", 0x1F02)):
+        v = gles.glGetString(q)
+        say("%s=%s" % (label, v.decode("utf-8", "replace") if v else "(null)"))
+except OSError as e:
+    say("glstrings=unavailable: %s" % e)
 PYEOF
   python3 /tmp/.distros-egl.py 2>&1 | head -n 40
 elif command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
@@ -731,6 +774,7 @@ elif command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
 #include <stdio.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <GLES2/gl2.h>
 int main(void) {
     EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (d == EGL_NO_DISPLAY) { printf("eglGetDisplay=NULL err=0x%x\n", eglGetError()); return 0; }
@@ -747,11 +791,13 @@ int main(void) {
     if (c == EGL_NO_CONTEXT) { printf("err=0x%x\n", eglGetError()); return 0; }
     if (eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) printf("eglMakeCurrent ok (surfaceless)\n");
     else printf("eglMakeCurrent failed err=0x%x\n", eglGetError());
+    printf("glvendor=%s\nglrenderer=%s\nglversion=%s\n",
+           glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
     return 0;
 }
 CEOF
-  (cc -o /tmp/.distros-egl /tmp/.distros-egl.c -lEGL 2>/tmp/.distros-egl-build.err || \
-   gcc -o /tmp/.distros-egl /tmp/.distros-egl.c -lEGL 2>>/tmp/.distros-egl-build.err) && /tmp/.distros-egl 2>&1 | head -n 40 || \
+  (cc -o /tmp/.distros-egl /tmp/.distros-egl.c -lEGL -lGLESv2 2>/tmp/.distros-egl-build.err || \
+   gcc -o /tmp/.distros-egl /tmp/.distros-egl.c -lEGL -lGLESv2 2>>/tmp/.distros-egl-build.err) && /tmp/.distros-egl 2>&1 | head -n 40 || \
    { echo "build failed:"; head -n 5 /tmp/.distros-egl-build.err; }
 elif command -v eglinfo >/dev/null 2>&1; then
   echo "PROBE=eglinfo"
@@ -772,13 +818,26 @@ fi
         val body = out.lines().filterNot { it.startsWith("DRI_MODULE=") || it.startsWith("PROBE=") }
             .joinToString("\n").trim()
         val contextOk = out.contains("eglMakeCurrent ok") || out.contains("eglCreateContext=ok")
+        // What the driver called itself. A context existing says nothing about which
+        // driver made it: llvmpipe and virpipe both create one, and the server's log
+        // is the other half of the answer (no "client context created" line means the
+        // context never reached the server at all).
+        val renderer = out.lines().firstOrNull { it.startsWith("glrenderer=") }
+            ?.removePrefix("glrenderer=")?.trim()?.takeIf { it.isNotBlank() && it != "(null)" }
+        val vendor = out.lines().firstOrNull { it.startsWith("glvendor=") }
+            ?.removePrefix("glvendor=")?.trim()?.takeIf { it.isNotBlank() && it != "(null)" }
+        val strings = when {
+            renderer != null -> " · GL_RENDERER \"$renderer\"" + (if (vendor != null) ", GL_VENDOR \"$vendor\"" else "")
+            contextOk -> " · the driver did not report GL_RENDERER, so which driver made that context is not established"
+            else -> ""
+        }
         val line = when {
-            contextOk -> "a GLES2 context was created in the container with virpipe (probe $probe, DRI module $module)"
+            contextOk -> "a GLES2 context was created in the container with virpipe (probe $probe, DRI module $module)" + strings
             probe == "none" ->
                 "the container has no way to test EGL (no python3, no compiler, no eglinfo/es2_info); DRI module $module"
             module == "no" ->
                 "the container has no DRI module for virgl, so virpipe cannot work there; probe $probe"
-            else -> "the container has the DRI module ($module) but no GLES2 context could be made (probe $probe)"
+            else -> "the container has the DRI module ($module) but no GLES2 context could be made (probe $probe)" + strings
         }
         lastProbeOk = contextOk
         Journal.record(
@@ -786,6 +845,18 @@ fi
             if (contextOk) 0 else 1,
             line + (if (body.isBlank()) "" else "\n" + body.take(1200)),
         )
+        // The other half of the same question, asked straight after the probe: what
+        // the server is serving. A context that is on the phone's GPU has a client at
+        // the server; a context that is llvmpipe has none, and the server's log then
+        // has no "client context created" line either.
+        val served = runCatching { clients() }.getOrNull()
+        if (!served.isNullOrBlank()) {
+            Journal.record(
+                "virgl clients after the GL probe in '$name'",
+                if (served.contains(" 0 with") || served.contains("0 client")) 1 else 0,
+                served + (if (contextOk && renderer == null) " · the probe made a context; see GL_RENDERER above" else ""),
+            )
+        }
         return line
     }
 

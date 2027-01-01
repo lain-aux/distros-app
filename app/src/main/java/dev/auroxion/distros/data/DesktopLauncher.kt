@@ -144,6 +144,36 @@ object DesktopLauncher {
     suspend fun gnomeNestedArgs(name: String, shellPath: String): String = gnomeArgs(name, shellPath)
 
     /**
+     * What the container said about the devkit: the path, that there is none, or
+     * that it did not answer at all.
+     *
+     * "Did not answer" and "not installed" were one answer here (null), and a
+     * container that had stopped answering was reported as a missing package. The
+     * three are told apart by the check printing NONE itself when it looked and
+     * found nothing.
+     */
+    data class Devkit(val path: String?, val answered: Boolean)
+
+    suspend fun devkit(name: String): Devkit {
+        val out = runCatching {
+            Shell.su(
+                "${Ds.BIN} --name='$name' run 'for p in /usr/libexec/mutter-devkit " +
+                    "/usr/lib/mutter-devkit /usr/lib/mutter-devkit/mutter-devkit /usr/bin/mutter-devkit; do " +
+                    "[ -f ${'$'}p ] && [ -x ${'$'}p ] && { echo FOUND=${'$'}p; exit 0; }; done; " +
+                    "w=${'$'}(command -v mutter-devkit 2>/dev/null); " +
+                    "[ -n \"${'$'}w\" ] && { echo FOUND=${'$'}w; exit 0; }; echo NONE'",
+                25_000,
+            )
+        }.getOrNull() ?: return Devkit(null, false)
+        val lines = out.output.lines().map { it.trim() }
+        val found = lines.firstOrNull { it.startsWith("FOUND=") }?.removePrefix("FOUND=")
+        if (!found.isNullOrBlank()) return Devkit(found, true)
+        if (out.timedOut) return Devkit(null, false)
+        if (lines.any { it == "NONE" }) return Devkit(null, true)
+        return Devkit(null, false)
+    }
+
+    /**
      * The mutter devkit binary `gnome-shell --devkit` launches, or null.
      *
      * The devkit is a separate binary and its path differs by distribution: Debian
@@ -151,18 +181,7 @@ object DesktopLauncher {
      * /usr/lib/mutter-devkit itself (not a directory with the binary inside it),
      * which is the path gnome-shell on his phone looked for and did not find.
      */
-    suspend fun devkitPath(name: String): String? {
-        val out = runCatching {
-            Shell.su(
-                "${Ds.BIN} --name='$name' run 'for p in /usr/libexec/mutter-devkit " +
-                    "/usr/lib/mutter-devkit /usr/lib/mutter-devkit/mutter-devkit /usr/bin/mutter-devkit; do " +
-                    "[ -f ${'$'}p ] && [ -x ${'$'}p ] && { echo ${'$'}p; exit 0; }; done; " +
-                    "command -v mutter-devkit 2>/dev/null'",
-                25_000,
-            ).output
-        }.getOrDefault("")
-        return out.lines().map { it.trim() }.firstOrNull { it.startsWith("/") }
-    }
+    suspend fun devkitPath(name: String): String? = devkit(name).path
 
     /**
      * The package that carries the devkit on this container's distribution.
@@ -320,35 +339,115 @@ echo "== end"
      * string Mesa hands it, so "virgl (Mali-G57)" and "llvmpipe (LLVM ...)" are told
      * apart on the card itself.
      */
-    suspend fun probeRenderer(name: String): String? {
+    suspend fun probeRenderer(name: String, user: String? = null): String? {
         val script = """
 [ -r /tmp/zygone-env.sh ] && . /tmp/zygone-env.sh
 [ -n "${'$'}WAYLAND_DISPLAY" ] || export WAYLAND_DISPLAY=/run/zygone/wayland-0
 export XDG_SESSION_TYPE=wayland
 if command -v eglinfo >/dev/null 2>&1; then
-  eglinfo -B -p wayland 2>&1 | grep -iE 'renderer|OpenGL version' | head -n 4
+  eglinfo -B -p wayland 2>&1 | grep -iE 'renderer|OpenGL version|vendor' | head -n 6
 elif command -v glxinfo >/dev/null 2>&1; then
-  glxinfo -B 2>&1 | grep -i 'renderer' | head -n 2
+  glxinfo -B 2>&1 | grep -iE 'renderer|OpenGL version|vendor' | head -n 4
 else
   echo __NOPROBE__
 fi
 """
         val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        // As the desktop's own account when it is known: this is the client that draws,
+        // and a renderer string read as root is not the same answer.
+        val arg = if (user.isNullOrBlank() || user == "root") "" else "--user=$user "
         val out = runCatching {
             Shell.su(
-                "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > /tmp/zygone-probe.sh && " +
+                "${Ds.BIN} --name='$name' ${arg}run 'echo $encoded | base64 -d > /tmp/zygone-probe.sh && " +
                     "chmod 644 /tmp/zygone-probe.sh && sh /tmp/zygone-probe.sh 2>&1'",
                 45_000,
             ).output
         }.getOrNull() ?: return null
         val lines = out.lines().map { it.trim() }.filter { it.isNotBlank() }
         if (lines.any { it.contains("__NOPROBE__") }) return null
-        val said = lines.filter { it.contains("renderer", true) || it.contains("OpenGL version", true) }
-            .joinToString("; ").ifBlank { lines.take(2).joinToString("; ") }
+        val said = lines.filter {
+            it.contains("renderer", true) || it.contains("OpenGL version", true) || it.contains("vendor", true)
+        }.joinToString("; ").ifBlank { lines.take(2).joinToString("; ") }
         if (said.isBlank()) return null
         lastRendererSaid[name] = said
         Journal.record("renderer in '$name'", 0, said)
         return said
+    }
+
+    /**
+     * Tells mutter to leave the container's vgem render node alone.
+     *
+     * What his 21:04 log shows, in mutter's own words: "Added device
+     * '/dev/dri/renderD128' (vgem) using no mode setting", "Created gbm renderer for
+     * '/dev/dri/renderD128'", "GPU /dev/dri/renderD128 selected as primary", "Failed
+     * to initialize accelerated iGPU/dGPU framebuffer sharing: Not hardware
+     * accelerated". renderD128 in that container is vgem, which has nothing behind
+     * it, so mutter builds its only renderer on a device that cannot accelerate and
+     * every pixel lands on llvmpipe - whatever GALLIUM_DRIVER says.
+     *
+     * With no DRM device at all, the devkit's headless mutter takes its surfaceless
+     * EGL renderer instead, and that is the path a GL client in the same container
+     * has already been measured on: "OpenGL compatibility profile renderer: virgl
+     * (Mali-G57)".
+     *
+     * The way to hide it is mutter's own: `should_ignore_device()` in
+     * src/backends/native/meta-backend-native.c returns
+     * `meta_is_udev_device_ignore (device)` for the default and headless backends,
+     * and that is `meta_has_udev_device_tag (device, "mutter-device-ignore")`. A tag
+     * is read from the udev database, so this writes the database entry for the
+     * device itself (works with no udev daemon in the container) and the rule file
+     * that produces the same tag where the image runs its own udev.
+     */
+    suspend fun ignoreVgemForMutter(name: String): String? {
+        val script = """
+tag=mutter-device-ignore
+rule=/etc/udev/rules.d/61-distros-ignore-vgem.rules
+mkdir -p /run/udev/data 2>/dev/null
+found=0
+for d in /sys/class/drm/renderD*; do
+  [ -e "${'$'}d" ] || continue
+  drv=${'$'}(basename "${'$'}(readlink -f "${'$'}d/device/driver" 2>/dev/null)" 2>/dev/null)
+  [ "${'$'}drv" = "vgem" ] || continue
+  dev=${'$'}(cat "${'$'}d/dev" 2>/dev/null)
+  [ -n "${'$'}dev" ] || continue
+  f="/run/udev/data/c${'$'}dev"
+  if [ -f "${'$'}f" ] && grep -qx "T:${'$'}tag" "${'$'}f" 2>/dev/null; then
+    echo "ALREADY=${'$'}d=${'$'}dev"
+  else
+    printf 'T:%s\n' "${'$'}tag" >> "${'$'}f" 2>/dev/null && echo "TAGGED=${'$'}d=${'$'}dev"
+  fi
+  found=${'$'}((found+1))
+done
+if [ "${'$'}found" -gt 0 ]; then
+  printf 'ACTION=="add|change", SUBSYSTEM=="drm", DRIVERS=="vgem", TAG+="%s"\n' "${'$'}tag" > "${'$'}rule" 2>/dev/null && echo "RULE=written"
+  if command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1; then
+    udevadm trigger --subsystem-match=drm >/dev/null 2>&1 && echo "UDEVADM=reloaded"
+  fi
+else
+  echo "NO_VGEM"
+fi
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = runCatching {
+            Shell.su(
+                "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > /tmp/.distros-vgem.sh && " +
+                    "chmod 700 /tmp/.distros-vgem.sh && sh /tmp/.distros-vgem.sh 2>&1'",
+                40_000,
+            ).output
+        }.getOrDefault("")
+        val lines = out.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val note = when {
+            lines.any { it.startsWith("TAGGED=") } ->
+                "mutter is told to ignore the container's vgem render node" +
+                    lines.filter { it.startsWith("TAGGED=") }.joinToString(", ") { " (" + it.removePrefix("TAGGED=") + ")" } +
+                    " with the udev tag mutter-device-ignore, so it has no DRM device and takes its surfaceless renderer"
+            lines.any { it.startsWith("ALREADY=") } ->
+                "the vgem render node already carries the udev tag mutter-device-ignore"
+            lines.any { it == "NO_VGEM" } -> "this container has no vgem render node, so mutter has nothing to be told to ignore"
+            else -> null
+        }
+        if (note != null) Journal.record("vgem and mutter in '$name'", 0, note + " · " + lines.joinToString(" "))
+        return note
     }
 
     /**
@@ -365,7 +464,7 @@ fi
      */
     suspend fun rendererEvidence(name: String): String? {
         val script = """
-grep -aE 'Created .*renderer|selected as primary|Ignoring DRM device|Using GBM format|Failed to initialize accelerated' /tmp/zygone-desktop.log 2>/dev/null | tail -n 6
+grep -aE 'Created .*renderer|selected as primary|Ignoring DRM device|Using GBM format|Failed to initialize accelerated|surfaceless|Added device|EGL platform' /tmp/zygone-desktop.log 2>/dev/null | tail -n 8
 """
         val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
         val out = runCatching {
@@ -381,7 +480,7 @@ grep -aE 'Created .*renderer|selected as primary|Ignoring DRM device|Using GBM f
                 if (l.length > 15 && l[2] == ':' && l[5] == ':') l.substringAfter(": ") else l
             }
             .distinct()
-            .take(4)
+            .take(6)
         return hits.joinToString("; ").ifBlank { null }
     }
 
@@ -797,10 +896,24 @@ grep -aE 'Created .*renderer|selected as primary|Ignoring DRM device|Using GBM f
      * started it. A switch that silently fell back to root is the difference
      * between "as aux" and the truth, and the journal has to show the truth.
      */
-    suspend fun effectiveUid(name: String, user: String): String {
+    /** A uid inside the container, or the fact that the container did not answer. */
+    data class Uid(val value: String, val answered: Boolean)
+
+    suspend fun effectiveUid(name: String, user: String): String =
+        effectiveUidAnswer(name, user).value
+
+    /**
+     * The desktop account's uid, and whether that is an answer at all.
+     *
+     * An empty string used to mean both "the container said nothing" and "the
+     * command printed nothing", and the launch read the second as "the user switch
+     * did not take". A torn-down or unresponsive container is not a bad account.
+     */
+    suspend fun effectiveUidAnswer(name: String, user: String): Uid {
         val arg = if (user == "root" || user.isBlank()) "" else "--user=$user "
-        val out = Shell.su("${Ds.BIN} --name='$name' ${arg}run 'id -u'", 20_000).output.trim()
-        return out.lines().lastOrNull { it.isNotBlank() }?.trim().orEmpty()
+        val out = Shell.su("${Ds.BIN} --name='$name' ${arg}run 'id -u'", 20_000)
+        val v = out.output.lines().lastOrNull { it.isNotBlank() }?.trim().orEmpty()
+        return Uid(v, !out.timedOut && v.isNotEmpty())
     }
 
     /** Whether the image's desktop is still the process it became. */
