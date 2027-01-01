@@ -319,14 +319,12 @@ object Graphics {
             return Resolution(
                 asked = r.asked,
                 resolved = Mode.VirGL,
-                // Three variables and nothing else. zygone's own drop-in for VirGL
-                // (docs/gpu/virgl/virgl.conf, v1.6.0) is exactly
-                // "GALLIUM_DRIVER=virpipe VTEST_SOCKET_NAME=<socket>", and its GPU page
-                // adds the one warning that matters here: "Not together with
-                // LIBGL_ALWAYS_SOFTWARE=1, which asks Mesa for the CPU". The 27 Dec
-                // dumps that show "GL renderer: virgl (Mali-G57)" came from launches
-                // with no software flag; setting it sends the driver to llvmpipe and
-                // the GPU is never asked.
+                // The mode's own variables, and the socket this launch found. Those
+                // include LIBGL_ALWAYS_SOFTWARE=1, which is not a contradiction - see
+                // env(Mode.VirGL): it is the first half of virgl_test_server's own
+                // documented client invocation, and without it Mesa never reaches
+                // GALLIUM_DRIVER at all. The desktop that ran on 1 Jan at 10:44 had
+                // exactly this pair set.
                 env = env(Mode.VirGL) + ("VTEST_SOCKET_NAME" to virglSocket),
                 why = "virpipe over the VirGL socket at $virglSocket, the phone's GPU served from the host",
                 fellBack = r.resolved != Mode.VirGL,
@@ -418,15 +416,27 @@ object Graphics {
         // looks at Mesa's default, /tmp/.virgl_test, while the bridge puts the
         // socket at the bind mount, and the compositor falls back with nothing
         // said. Zygone's own script sets the same variable for its X11 path.
-        // GALLIUM_DRIVER is the one that selects the vtest client driver, and
-        // VTEST_SOCKET_NAME names the socket. MESA_LOADER_DRIVER_OVERRIDE is gone: it
-        // names a DRI driver library, and there is no "virpipe" driver - the vtest
-        // driver is virtio_gpu, and GALLIUM_DRIVER picks virpipe inside it. Setting it
-        // to a name that does not exist is at best ignored and at worst a fallback
-        // nobody reads. zygone's own drop-in sets only the two below.
+        // GALLIUM_DRIVER selects the vtest client driver, VTEST_SOCKET_NAME names the
+        // socket, and LIBGL_ALWAYS_SOFTWARE=1 is part of the documented pair - not a
+        // request for the CPU.
+        //
+        // virgl_test_server's own manpage, verbatim: "With the server running, the
+        // clients can connect to it by running it with specific environment variables
+        // set to make mesa pick the virgl driver for rendering: LIBGL_ALWAYS_SOFTWARE=1
+        // GALLIUM_DRIVER=virpipe <client software>". The flag is what sends Mesa down
+        // the software-screen path, which is the only path where GALLIUM_DRIVER is then
+        // honoured; without it Mesa looks for a real driver on whatever DRM node is
+        // present, finds none, and the compositor draws in software. Removing it "because
+        // it says software" is the mistake this comment exists to stop: it was removed
+        // once, and the desktop went back to software rendering with no other change.
+        //
+        // MESA_LOADER_DRIVER_OVERRIDE is not here: it names a DRI driver library, and
+        // there is no "virpipe" driver - the vtest driver is virtio_gpu, and
+        // GALLIUM_DRIVER picks virpipe inside it.
         Mode.VirGL -> listOf(
             "GALLIUM_DRIVER" to "virpipe",
             "VTEST_SOCKET_NAME" to VIRGL_GUEST_SOCKET,
+            "LIBGL_ALWAYS_SOFTWARE" to "1",
         )
         // Droidspaces' own Turnip steps name these two.
         Mode.Turnip -> listOf(
