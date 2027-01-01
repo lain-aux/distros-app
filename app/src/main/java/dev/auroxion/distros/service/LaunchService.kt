@@ -2134,7 +2134,7 @@ class LaunchService : Service() {
         val note = when {
             refusedByUser -> "The connect test as $user did not run: the helper was not executable there."
             answer.startsWith("connect ok") -> "The socket answered a connect as $user."
-            else -> "The socket refused a connect as $user ($answer), so this desktop cannot reach the VirGL server."
+            else -> "The socket refused a connect as $user ($answer), so this desktop cannot reach $what."
         }
         return ConnectAnswer(
             ok = when {
