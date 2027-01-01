@@ -232,9 +232,13 @@ object VirglServer {
      * every accepted socket itself, so a connected unix socket in its fd table is a
      * client, and /dev/mali0 in the same table is a context open in the server.
      *
-     * "1 client(s), 0 with a Mali context" is something connected and nothing
-     * drawing, which is the state that went unnoticed all day; a client with a Mali
-     * context is a desktop drawing on the GPU.
+     * What this cannot say, and must not be printed as if it did: how many clients
+     * are drawing. Under --no-fork one process serves every connection, a connection
+     * outlives the client that made it, and a Mali context belongs to the server
+     * rather than to a connection. His 22:49 dump has the server reporting "0 with a
+     * Mali context" while a GL client in the same container read "virgl (Mali-G57)":
+     * the count is of connections and of an fd, and the client's own renderer string
+     * is the measurement of what draws.
      */
     suspend fun clients(): String {
         val script = """
@@ -269,11 +273,10 @@ for i in ${'$'}socks; do
   st=${'$'}(awk -v i="${'$'}i" '${'$'}7 == i {print ${'$'}6; exit}' /proc/net/unix 2>/dev/null)
   [ "${'$'}st" = "03" ] && connected=${'$'}((connected+1))
 done
-if [ "${'$'}kids" -gt 0 ]; then
-  echo "${'$'}kids client(s), ${'$'}mali with a Mali context"
-else
-  echo "${'$'}connected client(s), ${'$'}mali with a Mali context"
-  echo "(one server process: --no-fork, so a Mali context belongs to the server rather than to one client)"
+if [ "${'$'}mali" -gt 0 ]; then maliword=yes; else maliword=no; fi
+echo "${'$'}connected connection(s) open in the server · /dev/mali0 open in it: ${'$'}maliword"
+if [ "${'$'}kids" -eq 0 ]; then
+  echo "(one server process, --no-fork: a connection is not a context, so this count does not say whether a client is drawing)"
 fi
 """
         val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
@@ -845,6 +848,16 @@ fi
             if (contextOk) 0 else 1,
             line + (if (body.isBlank()) "" else "\n" + body.take(1200)),
         )
+        // The measurement the card quotes. Taken here, before the desktop starts, and
+        // not again afterwards: this server runs --no-fork, one client at a time, and a
+        // second GL client connecting while the desktop is drawing is not something to
+        // risk on a running session (his 22:49 log lost the desktop's rendering
+        // connection in the same second an eglinfo probe ran as the desktop user).
+        if (renderer != null) {
+            DesktopLauncher.lastRendererSaid[name] =
+                "GL_RENDERER \"$renderer\"" + (if (vendor != null) ", GL_VENDOR \"$vendor\"" else "") +
+                    " (surfaceless, with this launch's environment, before the desktop started)"
+        }
         // The other half of the same question, asked straight after the probe: what
         // the server is serving. A context that is on the phone's GPU has a client at
         // the server; a context that is llvmpipe has none, and the server's log then

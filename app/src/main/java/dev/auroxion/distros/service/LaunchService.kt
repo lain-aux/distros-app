@@ -1648,6 +1648,42 @@ class LaunchService : Service() {
                                 started.output.take(200) + ". "
                         }
                     }
+                    // The devkit is the shell's only window: when its client dies, mutter
+                    // shuts the shell down with it ("Client error: socket disconnected",
+                    // "D-Bus client with active sessions vanished", "Shutting down GNOME
+                    // Shell"). Whatever ended it, one restart of the pair is worth more
+                    // than a dead container, and it is done once so a crash loop cannot
+                    // pass for progress.
+                    if (!alive && started.ok) {
+                        val why = desktopLog.lines().firstOrNull {
+                            it.contains("lost connection to rendering server", true) ||
+                                it.contains("socket disconnected", true) ||
+                                it.contains("Shutting down", true)
+                        }?.trim().orEmpty()
+                        Journal.record(
+                            "the desktop died within six seconds in '$name'",
+                            1,
+                            (if (why.isBlank()) "the compositor was gone six seconds after it started" else "its own words: $why") +
+                                " · starting it again once",
+                        )
+                        runCatching { DesktopLauncher.stopExisting(name) }
+                        delay(1_000)
+                        val again = runCatching { DesktopLauncher.start(name, plan, gfx, sandbox) }.getOrNull()
+                        if (again?.ok == true) {
+                            startedDesktopFor.add(name)
+                            delay(3_000)
+                            aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                            delay(3_000)
+                            alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                            desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
+                            rendererNote = rendererNote + "It exited within six seconds" +
+                                (if (why.isBlank()) "" else " ($why)") + ", so it was started again once" +
+                                (if (alive) " and stayed up." else " and it exited again.")
+                        } else {
+                            rendererNote = rendererNote + "It exited within six seconds and the restart did not start: " +
+                                (again?.output?.take(200) ?: "no answer") + ". "
+                        }
+                    }
                     val sessions = runCatching { DesktopLauncher.sessionCount(name) }.getOrNull()
                     if (sessions != null && (plan.label == "GNOME" || plan.label == "Phosh")) {
                         desktopNote = "logind in the container reports $sessions session(s) after this launch. " +
@@ -1668,25 +1704,25 @@ class LaunchService : Service() {
                         runCatching { dev.auroxion.distros.data.VirglServer.clients() }.getOrNull()
                     } else null
                     if (!virglClients.isNullOrBlank()) {
-                        Journal.record(
-                            "virgl clients for '$name'",
-                            if (virglClients.contains(" 0 with")) 1 else 0,
-                            virglClients,
-                        )
+                        Journal.record("virgl server connections for '$name'", 0, virglClients)
                     }
                     val mutterSaid = runCatching { DesktopLauncher.rendererEvidence(name) }.getOrNull()
-                    // Read as the desktop's own account: the client that draws is the
-                    // one whose renderer matters, and eglinfo as root is not that client.
-                    val probed = if (alive) {
-                        runCatching { DesktopLauncher.probeRenderer(name, plan.user) }.getOrNull()
-                    } else null
+                    // No GL client is started here, and that is deliberate. The VirGL
+                    // server runs --no-fork, one client at a time, and his 22:49 dump has
+                    // the desktop's own rendering connection reset ("lost connection to
+                    // rendering server on 8 read -1 104", then mutter's "Client error:
+                    // socket disconnected" and "Shutting down GNOME Shell") in the same
+                    // second an eglinfo probe ran as the desktop user. The measurement is
+                    // taken before the desktop starts instead, by the GL probe, and quoted
+                    // from there.
+                    val measured = DesktopLauncher.lastRendererSaid[name]
                     val rendererSaid = buildString {
                         if (used != null) append("renderer asked for: $used. ")
                         if (!mutterSaid.isNullOrBlank()) append("mutter itself: $mutterSaid. ")
-                        if (!probed.isNullOrBlank()) append("a GL client in that session reads: $probed. ")
-                        if (!virglClients.isNullOrBlank()) append("virgl: $virglClients. ")
-                        if (used != null && probed == null && mutterSaid.isNullOrBlank()) {
-                            append("Nothing in the session named a renderer, so which driver answered is not established. ")
+                        if (!measured.isNullOrBlank()) append("a GL client in the container reads: $measured. ")
+                        if (!virglClients.isNullOrBlank()) append("the VirGL server: $virglClients. ")
+                        if (measured.isNullOrBlank() && mutterSaid.isNullOrBlank()) {
+                            append("Nothing named a renderer, so which driver answered is not established. ")
                         }
                     }
                     desktopNote = desktopNote + "The app started the compositor itself: ${plan.command}" +

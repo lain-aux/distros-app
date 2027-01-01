@@ -399,33 +399,54 @@ fi
      * that produces the same tag where the image runs its own udev.
      */
     suspend fun ignoreVgemForMutter(name: String): String? {
-        val script = """
-tag=mutter-device-ignore
-rule=/etc/udev/rules.d/61-distros-ignore-vgem.rules
-mkdir -p /run/udev/data 2>/dev/null
-found=0
+        // The host's /sys is the one that knows what a node is: inside the container
+        // /sys/class/drm came back empty (his 22:47 dump: the check printed NO_VGEM and
+        // mutter then added /dev/dri/renderD128 (vgem) anyway), while the host sees the
+        // whole tree. So the host names the node and its device numbers, and the
+        // container only writes the entry.
+        val hostScript = """
 for d in /sys/class/drm/renderD*; do
   [ -e "${'$'}d" ] || continue
   drv=${'$'}(basename "${'$'}(readlink -f "${'$'}d/device/driver" 2>/dev/null)" 2>/dev/null)
-  [ "${'$'}drv" = "vgem" ] || continue
-  dev=${'$'}(cat "${'$'}d/dev" 2>/dev/null)
-  [ -n "${'$'}dev" ] || continue
-  f="/run/udev/data/c${'$'}dev"
-  if [ -f "${'$'}f" ] && grep -qx "T:${'$'}tag" "${'$'}f" 2>/dev/null; then
-    echo "ALREADY=${'$'}d=${'$'}dev"
-  else
-    printf 'T:%s\n' "${'$'}tag" >> "${'$'}f" 2>/dev/null && echo "TAGGED=${'$'}d=${'$'}dev"
-  fi
-  found=${'$'}((found+1))
+  [ "${'$'}drv" = vgem ] || continue
+  echo "V=${'$'}{d##*/renderD}=${'$'}(cat "${'$'}d/dev" 2>/dev/null)"
 done
-if [ "${'$'}found" -gt 0 ]; then
-  printf 'ACTION=="add|change", SUBSYSTEM=="drm", DRIVERS=="vgem", TAG+="%s"\n' "${'$'}tag" > "${'$'}rule" 2>/dev/null && echo "RULE=written"
-  if command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1; then
-    udevadm trigger --subsystem-match=drm >/dev/null 2>&1 && echo "UDEVADM=reloaded"
-  fi
+"""
+        val hostList = runCatching { Shell.su(hostScript, 20_000).output }.getOrDefault("")
+        val nodes = hostList.lines().map { it.trim() }.filter { it.startsWith("V=") }
+            .mapNotNull { line ->
+                val parts = line.removePrefix("V=").split("=")
+                if (parts.size == 2 && parts[0].isNotBlank() && parts[1].contains(":")) parts[0] to parts[1] else null
+            }
+        if (nodes.isEmpty()) {
+            Journal.record(
+                "vgem and mutter in '$name'",
+                1,
+                "the host reports no vgem render node, so there is nothing to hide from mutter · host said: " +
+                    hostList.trim().ifBlank { "(nothing)" },
+            )
+            return null
+        }
+        val writes = nodes.joinToString("\n") { (n, mm) ->
+            """
+f=/run/udev/data/c$mm
+if [ -f "${'$'}f" ] && grep -qx 'T:mutter-device-ignore' "${'$'}f" 2>/dev/null; then
+  echo "ALREADY=renderD$n=$mm"
 else
-  echo "NO_VGEM"
+  printf 'T:mutter-device-ignore\n' >> "${'$'}f" 2>/dev/null && echo "TAGGED=renderD$n=$mm"
 fi
+""".trimIndent()
+        }
+        val script = """
+mkdir -p /run/udev/data 2>/dev/null
+$writes
+printf 'ACTION=="add|change", SUBSYSTEM=="drm", DRIVERS=="vgem", TAG+="mutter-device-ignore"\n' > /etc/udev/rules.d/61-distros-ignore-vgem.rules 2>/dev/null && echo "RULE=written"
+if command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1; then
+  udevadm trigger --subsystem-match=drm >/dev/null 2>&1 && echo "UDEVADM=reloaded"
+fi
+echo "DEV_DRI=${'$'}(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
+echo "SYS_DRM=${'$'}(ls /sys/class/drm 2>/dev/null | tr '\n' ' ')"
+echo "UDEV_DATA=${'$'}(ls /run/udev/data 2>/dev/null | tr '\n' ' ')"
 """
         val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
         val out = runCatching {
@@ -435,20 +456,24 @@ fi
                 40_000,
             ).output
         }.getOrDefault("")
-        val lines = out.lines().map { it.trim() }.filter { it.isNotBlank() }
-        val note = when {
-            lines.any { it.startsWith("TAGGED=") } ->
-                "mutter is told to ignore the container's vgem render node" +
-                    lines.filter { it.startsWith("TAGGED=") }.joinToString(", ") { " (" + it.removePrefix("TAGGED=") + ")" } +
-                    " with the udev tag mutter-device-ignore, so it has no DRM device and takes its surfaceless renderer"
-            lines.any { it.startsWith("ALREADY=") } ->
-                "the vgem render node already carries the udev tag mutter-device-ignore"
-            lines.any { it == "NO_VGEM" } -> "this container has no vgem render node, so mutter has nothing to be told to ignore"
-            else -> null
-        }
-        if (note != null) Journal.record("vgem and mutter in '$name'", 0, note + " · " + lines.joinToString(" "))
+        val said = out.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val tagged = said.filter { it.startsWith("TAGGED=") || it.startsWith("ALREADY=") }
+            .joinToString(", ") { it.substringAfter("=") }
+        val note = if (tagged.isNotBlank())
+            "mutter is told to ignore this container's vgem render node(s) $tagged with the udev tag " +
+                "mutter-device-ignore (/run/udev/data/c<major>:<minor>), so it has no DRM device and takes its " +
+                "surfaceless renderer"
+        else null
+        Journal.record(
+            "vgem and mutter in '$name'",
+            if (tagged.isNotBlank()) 0 else 1,
+            (note ?: "the tag could not be written") + " · host: " +
+                nodes.joinToString(", ") { "renderD${it.first}=${it.second}" } +
+                " · container: " + said.joinToString(" · "),
+        )
         return note
     }
+
 
     /**
      * mutter's own account of the device it took.

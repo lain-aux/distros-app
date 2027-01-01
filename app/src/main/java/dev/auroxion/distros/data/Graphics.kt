@@ -326,7 +326,13 @@ object Graphics {
     fun forContainer(r: Resolution, hasRenderNode: Boolean, virglSocket: String?): Resolution {
         if (r.resolved == Mode.VirGL && virglSocket != null) {
             val w = forWayland(r, virglSocket)
+            // One entry per variable: the mode's own VTEST_SOCKET_NAME and the socket
+            // this launch found are the same key, and printing it twice on the card
+            // reads like two settings.
+            val seen = LinkedHashMap<String, String>()
+            w.env.forEach { (k, v) -> seen[k] = v }
             return w.copy(
+                env = seen.map { (k, v) -> k to v },
                 why = w.why + (if (hasRenderNode)
                     ". The container also has a DRM render node; this launch does not use it, because VirGL was " +
                         "resolved and its server is listening"
