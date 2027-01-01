@@ -1380,7 +1380,29 @@ class LaunchService : Service() {
                 // was the wlroots path for ztMETRO. That is why a GNOME launch could
                 // report "listening" over a socket that refused a probe: nothing ever
                 // asked. It is asked on every VirGL launch now, whatever the desktop.
-                if (virglPath) desktopNote = virglConnectNote(name, plan.user, desktopNote)
+                // The container's own client is the authority. The app-side connect is
+                // advisory (its uid, its label); this one is the client that will draw,
+                // so a refusal here is what turns the launch into a CPU one, and it says
+                // so instead of starting a desktop that cannot reach the server.
+                if (virglPath) {
+                    val answer = runCatching { virglConnectAs(name, plan.user) }.getOrNull()
+                    if (answer != null) {
+                        desktopNote = (if (desktopNote.isBlank()) "" else desktopNote + " ") + answer.note
+                        if (answer.ok == false) {
+                            gfx = dev.auroxion.distros.data.Graphics.forWayland(graphics, null).copy(
+                                why = "the desktop's own client was refused by the VirGL socket, so this launch draws on the CPU",
+                            )
+                            plan = planEnvFor(name, plan, gfx, prefs, diagVirpipe, false)
+                            desktopNote = desktopNote + " VirGL was asked for, the desktop's own client could not " +
+                                "connect, so this launch draws on the CPU."
+                            Journal.record(
+                                "VirGL refused by the container's own client for '$name'",
+                                1,
+                                answer.note,
+                            )
+                        }
+                    }
+                }
                 Registry.launch(
                     LaunchState(name, LaunchStage.Desktop, "Starting ${plan.command} as ${plan.user}, from ${plan.foundBy}")
                 )
@@ -1986,12 +2008,15 @@ class LaunchService : Service() {
      * inside mesa, with an error that never names the permission.
      */
     private suspend fun virglConnectNote(name: String, user: String, noteIn: String): String {
-        val note = runCatching { virglConnectAs(name, user) }.getOrNull().orEmpty()
+        val note = runCatching { virglConnectAs(name, user) }.getOrNull()?.note.orEmpty()
         if (note.isBlank()) return noteIn
         return (if (noteIn.isBlank()) "" else noteIn + " ") + note
     }
 
-    private suspend fun virglConnectAs(name: String, user: String): String {
+    /** What the container's own client said: ok, refused, or not asked (null). */
+    private data class ConnectAnswer(val ok: Boolean?, val note: String)
+
+    private suspend fun virglConnectAs(name: String, user: String): ConnectAnswer {
         val guest = dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET
         val shared = dev.auroxion.distros.data.VirglServer.SHARED_HOST_DIR
         val staged = runCatching {
@@ -2007,7 +2032,7 @@ class LaunchService : Service() {
                 1,
                 "the connect helper could not be written, so nothing was asked",
             )
-            return "The connect test did not run: its helper could not be written."
+            return ConnectAnswer(null, "The connect test did not run: its helper could not be written.")
         }
         // Beside the socket the app already binds into the container, so nothing has
         // to be pushed through a command line.
@@ -2076,11 +2101,19 @@ class LaunchService : Service() {
             (if (log.isBlank()) "it printed nothing" else log.take(700)) +
                 " · server state " + alive.ifBlank { "unknown" },
         )
-        return when {
+        val note = when {
             refusedByUser -> "The connect test as $user did not run: the helper was not executable there."
             answer.startsWith("connect ok") -> "The socket answered a connect as $user."
             else -> "The socket refused a connect as $user ($answer), so this desktop cannot reach the VirGL server."
         }
+        return ConnectAnswer(
+            ok = when {
+                refusedByUser -> null
+                answer.startsWith("connect ok") -> true
+                else -> false
+            },
+            note = note,
+        )
     }
 
     private suspend fun journalRenderer(name: String) {

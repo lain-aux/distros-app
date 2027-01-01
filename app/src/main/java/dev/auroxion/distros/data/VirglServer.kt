@@ -475,13 +475,14 @@ echo "${'$'}kids client(s), ${'$'}ctx with a Mali context"
                 // client, so the compositor and every GL client render in parallel
                 // processes. The log then carries "client: ..." lines, one per client
                 // as it comes and goes, which is also how to count who is connected.
-                // stdbuf when the phone has it: a redirected stdout is block-buffered,
-                // so the server's own "client: ..." lines sit in a 4 KB buffer and a
-                // log read minutes later says nothing happened. Android's toybox has no
-                // stdbuf, which is why the client and context counts above are read from
-                // /proc and do not depend on this.
-                "( if command -v stdbuf >/dev/null 2>&1; then if command -v setsid >/dev/null 2>&1; then setsid stdbuf -oL '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & else nohup stdbuf -oL '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & fi; " +
-                "elif command -v setsid >/dev/null 2>&1; then setsid '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & " +
+                // No stdbuf. It was here to unbuffer the log, and it is a glibc
+                // coreutils trick: it sets LD_PRELOAD to libstdbuf.so and re-execs, and
+                // bionic has no such library. A launch that wrapped the server in it
+                // produced a completely empty log and a server that never accepted,
+                // while the same binary started by hand without it answered a handshake
+                // and served six clients. The client and context counts are read from
+                // /proc, so nothing here needs the log to be unbuffered.
+                "( if command -v setsid >/dev/null 2>&1; then setsid '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & " +
                 "else nohup '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & fi; echo \$! > /data/local/tmp/distros-virgl.pid ) ; " +
                 "i=0; while [ ! -S '$SOCKET' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
                 "echo __PID__\$(cat /data/local/tmp/distros-virgl.pid 2>/dev/null); " +
@@ -539,41 +540,26 @@ echo "${'$'}kids client(s), ${'$'}ctx with a Mali context"
                     else -> "$SOCKET was chmod 0777; its mode was not read back"
                 },
             )
-            // A file is not a listener. A server that bound and then died leaves the
-            // file behind, and every client that connects to it is refused while this
-            // app's own check - "the socket is there" - reports a healthy server. A
-            // launch showed exactly that: socket 0777 at the right path, a process in
-            // its accept loop, and a client refused. So the answer is a connection,
-            // made here, and a refused one gets one clean restart before it is called
-            // a failure.
+            // A file is not a listener, so a connection is asked - but the answer here
+            // is advisory only, and it never kills the server.
+            //
+            // This connect comes from the app's own uid to a socket created by root in
+            // /data/local/tmp. SELinux can refuse exactly that, and a refusal would look
+            // identical to a dead server; killing a healthy server on that evidence is
+            // how a working launch turned into a CPU one. The authority is the client
+            // that matters, the desktop's own user inside the container
+            // (LaunchService.virglConnectAs), and that one decides VirGL or CPU.
             if (!acceptsConnection(SOCKET)) {
                 Journal.record(
-                    "VirGL server socket refused a connection",
+                    "app-side connect to the VirGL socket was refused",
                     1,
-                    "$SOCKET exists and was opened to every user, but a connect to it was refused. " +
-                        "Restarting it once, then asking again.",
+                    "$SOCKET exists and the server process is there, but a connect from this app's own uid was " +
+                        "refused. Advisory only: the server is left alone, and the desktop's own client inside the " +
+                        "container decides whether this launch is VirGL or CPU. If the desktop's client connects, " +
+                        "this was the app's label, not the server.",
                 )
-                val retry = Shell.su(
-                    "pkill -f '$MATCH' 2>/dev/null; i=0; while pgrep -f '$MATCH' >/dev/null 2>&1 && [ \$i -lt 25 ]; do sleep 0.2; i=\$((i+1)); done; " +
-                        "mkdir -p '$SHARED_HOST_DIR' && chmod 0777 '$SHARED_HOST_DIR' && rm -f '$SOCKET' && cd '$libDir' && " +
-                        envAndStart,
-                    waitMs.toLong() + 20_000,
-                )
-                if (!retry.output.contains("__SOCK__yes") || !acceptsConnection(SOCKET)) {
-                    val said = serverLines(retry.output)
-                    val why = "the VirGL socket at $SOCKET exists but refuses connections" +
-                        (if (said.isBlank()) "" else ": " + said.take(400))
-                    lastLog = said
-                    lastFailure = why
-                    Journal.record("VirGL server socket still refused after a restart", 1, why)
-                    return state(context).copy(phase = Phase.Failed, log = said)
-                }
-                Journal.record(
-                    "VirGL server restarted and accepts connections",
-                    0,
-                    "the first server held the socket file but refused connections; after the restart a " +
-                        "connect to $SOCKET succeeded",
-                )
+            } else {
+                Journal.record("app-side connect to the VirGL socket", 0, "a connect to $SOCKET succeeded")
             }
             return state(context)
         }
