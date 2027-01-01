@@ -1347,14 +1347,16 @@ class LaunchService : Service() {
                     return DesktopOutcome("", failure = sessionProblem)
                 }
 
-                // VirGL, from the desktop user's side: a connect to the
-                // socket, as that user, before anything starts. The socket is
-                // a unix socket, so this is a permission question, and the
-                // answer decides whether virpipe can work at all.
-                // KWin is not wlroots, and /tmp/.virgl_test is the wlroots virgl
-                // path (it exists for ztMETRO). Asking a KDE session whether it can
-                // reach that socket says nothing about whether it drew.
-                if (virglPath && plan.wlroots) desktopNote = virglConnectNote(name, plan.user, desktopNote)
+                // VirGL, from the desktop user's side: a connect to the socket, as
+                // that user, before anything starts. The socket is a unix socket, so
+                // this is a permission question, and the answer decides whether virpipe
+                // can work at all.
+                //
+                // It used to run only for wlroots desktops, because /tmp/.virgl_test
+                // was the wlroots path for ztMETRO. That is why a GNOME launch could
+                // report "listening" over a socket that refused a probe: nothing ever
+                // asked. It is asked on every VirGL launch now, whatever the desktop.
+                if (virglPath) desktopNote = virglConnectNote(name, plan.user, desktopNote)
                 Registry.launch(
                     LaunchState(name, LaunchStage.Desktop, "Starting ${plan.command} as ${plan.user}, from ${plan.foundBy}")
                 )
@@ -1495,12 +1497,27 @@ class LaunchService : Service() {
                     // renderer it built; a GL client in that session says what Mesa
                     // actually handed out. "virgl (Mali-G57)" and "llvmpipe" is the whole
                     // answer, and it is read, not inferred.
+                    // And what the server itself is serving: clients, and how many of
+                    // them hold a Mali context. That is the answer to "is this desktop
+                    // rendering on the GPU", asked of the processes rather than inferred
+                    // from a log that is block-buffered.
+                    val virglClients = if (gfx.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                        runCatching { dev.auroxion.distros.data.VirglServer.clients() }.getOrNull()
+                    } else null
+                    if (!virglClients.isNullOrBlank()) {
+                        Journal.record(
+                            "virgl clients for '$name'",
+                            if (virglClients.contains(" 0 with")) 1 else 0,
+                            virglClients,
+                        )
+                    }
                     val mutterSaid = runCatching { DesktopLauncher.rendererEvidence(name) }.getOrNull()
                     val probed = if (alive) runCatching { DesktopLauncher.probeRenderer(name) }.getOrNull() else null
                     val rendererSaid = buildString {
                         if (used != null) append("renderer asked for: $used. ")
                         if (!mutterSaid.isNullOrBlank()) append("mutter itself: $mutterSaid. ")
                         if (!probed.isNullOrBlank()) append("a GL client in that session reads: $probed. ")
+                        if (!virglClients.isNullOrBlank()) append("virgl: $virglClients. ")
                         if (used != null && probed == null && mutterSaid.isNullOrBlank()) {
                             append("Nothing in the session named a renderer, so which driver answered is not established. ")
                         }

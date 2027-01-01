@@ -211,6 +211,45 @@ object VirglServer {
     }
 
     /**
+     * What the server is doing right now, in one line: how many clients it serves
+     * and how many of them have a GL context on the phone's GPU.
+     *
+     * Read from /proc, not from the server's log. The log is block-buffered when it
+     * is redirected to a file, so counting its lines answered "nothing happened" all
+     * day while six clients were connected. With one forked child per client a child
+     * is a client, and a child holding /dev/mali0 is a client with a context on the
+     * Mali. "3 clients, 3 with a Mali context" is a desktop rendering on the GPU;
+     * "1 client, 0 with a Mali context" is something connected and nothing drawing,
+     * which is the state that went unnoticed all day.
+     */
+    suspend fun clients(): String {
+        val script = """
+sp=${'$'}(pgrep -f '$MATCH' | head -n 1)
+if [ -z "${'$'}sp" ]; then echo "no server is running"; exit 0; fi
+kids=0
+ctx=0
+for d in /proc/[0-9]*; do
+  p=${'$'}{d#/proc/}
+  [ "${'$'}p" = "${'$'}sp" ] && continue
+  pp=${'$'}(awk '/^PPid:/{print ${'$'}2}' "${'$'}d/status" 2>/dev/null)
+  [ "${'$'}pp" = "${'$'}sp" ] || continue
+  kids=${'$'}((kids+1))
+  if ls -l "${'$'}d/fd" 2>/dev/null | grep -q 'mali0'; then ctx=${'$'}((ctx+1)); fi
+done
+echo "${'$'}kids client(s), ${'$'}ctx with a Mali context"
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = runCatching {
+            Shell.su(
+                "echo $encoded | base64 -d > /data/local/tmp/distros-virgl-status.sh && " +
+                    "sh /data/local/tmp/distros-virgl-status.sh 2>&1",
+                25_000,
+            ).output
+        }.getOrDefault("")
+        return out.lines().map { it.trim() }.filter { it.isNotBlank() }.lastOrNull().orEmpty()
+    }
+
+    /**
      * Whether the socket actually accepts a connection, asked by connecting.
      *
      * A socket file is not a listener: a server that bound and then died leaves the
@@ -430,7 +469,13 @@ object VirglServer {
                 // client, so the compositor and every GL client render in parallel
                 // processes. The log then carries "client: ..." lines, one per client
                 // as it comes and goes, which is also how to count who is connected.
-                "( if command -v setsid >/dev/null 2>&1; then setsid '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & " +
+                // stdbuf when the phone has it: a redirected stdout is block-buffered,
+                // so the server's own "client: ..." lines sit in a 4 KB buffer and a
+                // log read minutes later says nothing happened. Android's toybox has no
+                // stdbuf, which is why the client and context counts above are read from
+                // /proc and do not depend on this.
+                "( if command -v stdbuf >/dev/null 2>&1; then if command -v setsid >/dev/null 2>&1; then setsid stdbuf -oL '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & else nohup stdbuf -oL '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & fi; " +
+                "elif command -v setsid >/dev/null 2>&1; then setsid '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & " +
                 "else nohup '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & fi; echo \$! > /data/local/tmp/distros-virgl.pid ) ; " +
                 "i=0; while [ ! -S '$SOCKET' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
                 "echo __PID__\$(cat /data/local/tmp/distros-virgl.pid 2>/dev/null); " +
