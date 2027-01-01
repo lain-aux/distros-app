@@ -198,6 +198,71 @@ object DesktopLauncher {
      * connects and never maps. Then the devkit's own log lines, and whether it is
      * still alive a minute in.
      */
+    /**
+     * Who zygone is showing, in its own words.
+     *
+     * zygone admits one PID namespace per visit: src/session/session.c let_in() checks
+     * owner_admit() and closes every other guest's client at the socket, which a GTK
+     * app reports as "Failed to open display". Its log is the only place that names
+     * the owner - "the screen is the guest's of PID namespace N, pid P's" - and a
+     * refusal reads "refused pid P: its PID namespace N is not the one shown, M".
+     */
+    data class ZygoneOwner(val ns: String, val pid: String, val line: String, val refused: String)
+
+    suspend fun zygoneOwner(): ZygoneOwner? {
+        val out = runCatching {
+            Shell.su(
+                "L=" + Zy.LOG + "; " +
+                    "o=\$(grep -a \"the screen is the guest's\" \"\$L\" 2>/dev/null | tail -n 1); " +
+                    "r=\$(grep -a 'is not the one shown' \"\$L\" 2>/dev/null | tail -n 1); " +
+                    "echo \"__O__\$o\"; echo \"__R__\$r\"",
+                20_000,
+            ).output
+        }.getOrDefault("")
+        val line = out.lines().firstOrNull { it.startsWith("__O__") }?.removePrefix("__O__")?.trim().orEmpty()
+        val refused = out.lines().firstOrNull { it.startsWith("__R__") }?.removePrefix("__R__")?.trim().orEmpty()
+        if (line.isBlank()) return null
+        val ns = Regex("namespace (\\d+)").find(line)?.groupValues?.get(1).orEmpty()
+        val pid = Regex("pid (\\d+)").find(line)?.groupValues?.get(1).orEmpty()
+        if (ns.isBlank() || pid.isBlank()) return null
+        return ZygoneOwner(ns = ns, pid = pid, line = line, refused = refused)
+    }
+
+    /** This container's PID namespace, as the kernel numbers it. */
+    suspend fun containerPidNs(name: String): String? {
+        val out = runCatching {
+            Shell.su("${Ds.BIN} --name='$name' run 'readlink /proc/self/ns/pid 2>/dev/null'", 20_000).output
+        }.getOrDefault("")
+        return Regex("pid:\\[(\\d+)\\]").find(out)?.groupValues?.get(1)
+    }
+
+    /**
+     * zygone's display socket, in its own words: what it is, who owns it, its mode.
+     *
+     * The devkit is zygone's client - that is the process that presents the shell's
+     * frames - so a desktop whose account cannot open this socket dies at "Failed to
+     * open display" and takes the shell with it. Reported on every launch so the answer
+     * is on the card before it is needed, and never inferred from a devkit warning
+     * afterwards.
+     */
+    suspend fun zygoneSocketFacts(name: String): String {
+        val out = runCatching {
+            Shell.su(
+                "${Ds.BIN} --name='$name' run 'S=/run/zygone/wayland-0; " +
+                    "if [ -S \"\$S\" ]; then echo \"__F__\$(stat -c %a:%U:%G \"\$S\" 2>/dev/null)\"; " +
+                    "else echo __F__missing; fi'",
+                20_000,
+            ).output
+        }.getOrDefault("")
+        val facts = out.lines().firstOrNull { it.contains("__F__") }
+            ?.substringAfter("__F__")?.trim().orEmpty()
+        return when {
+            facts.isEmpty() -> "/run/zygone/wayland-0 could not be read"
+            facts == "missing" -> "/run/zygone/wayland-0 is not there"
+            else -> "/run/zygone/wayland-0 is $facts"
+        }
+    }
+
     suspend fun collectDiagnostics(name: String, user: String): String {
         val script = """
 S=/run/zygone/wayland-0
@@ -321,6 +386,23 @@ grep -aE 'Created .*renderer|selected as primary|Ignoring DRM device|Using GBM f
     val lastRendererSaid = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** Whether the desktop's account could open the container's DRM nodes. */
     val lastDriNote = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * Keys zygone's own env file may carry that this app decides instead.
+     *
+     * zygone writes /run/zygone/env for the desktops it supports, several of which are
+     * X11 or software-rendered. Carrying those keys into a Wayland launch overrode this
+     * app's own resolution silently.
+     */
+    private val ZYGONE_ENV_DROPPED = setOf(
+        "GALLIUM_DRIVER",
+        "MESA_LOADER_DRIVER_OVERRIDE",
+        "VTEST_SOCKET_NAME",
+        "LIBGL_ALWAYS_SOFTWARE",
+        "GSK_RENDERER",
+        "DISPLAY",
+        "XAUTHORITY",
+    )
 
     /** The binary a desktop id names, from the recipes: "gnome" -> "gnome-shell". */
     fun recipeBinary(id: String): String? =
@@ -1281,9 +1363,18 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
             append("export HOME=").append(home).append("\n")
             append("export XDG_RUNTIME_DIR=").append(runtime).append("\n")
             // zygone's own file, line for line: it already carries "export KEY=value".
+            // The graphics keys are the exception. They are this launch's decision, and
+            // zygone's file is written for its own X11/software path: a
+            // LIBGL_ALWAYS_SOFTWARE=1 or GSK_RENDERER=cairo carried in from there reached
+            // gnome-shell on a launch the app called VirGL, which is what pinned the
+            // shell to the CPU while the card claimed the GPU. They are dropped here and
+            // set again below from this launch's own resolution.
             envLines.forEach { raw ->
                 val line = raw.removePrefix("export ").trim()
-                if (line.contains("=")) append("export ").append(line).append("\n")
+                val key = line.substringBefore("=")
+                if (line.contains("=") && key !in ZYGONE_ENV_DROPPED) {
+                    append("export ").append(line).append("\n")
+                }
             }
             // Again, after the image's own session defaults: the account chosen in the
             // app owns HOME and the runtime dir, not whatever the image baked into its
@@ -1379,6 +1470,11 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
         // session spawns, not only on the process we exec.
         val session = buildString {
             append("#!/bin/sh\n")
+            // The same unset as the launcher, and here it is the one that counts: this
+            // script is what `su -l` runs and what execs the compositor, so the launcher's
+            // shell (and its unset) is gone by now. Without this line the unset above has
+            // never had any effect on the session.
+            append("unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE VTEST_SOCKET_NAME LIBGL_ALWAYS_SOFTWARE GSK_RENDERER\n")
             append(envBlock)
             append("if command -v dbus-update-activation-environment >/dev/null 2>&1; then\n")
             append("  dbus-update-activation-environment --all 2>/dev/null\n")

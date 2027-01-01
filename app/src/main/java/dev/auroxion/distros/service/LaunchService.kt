@@ -1380,6 +1380,72 @@ class LaunchService : Service() {
                 // was the wlroots path for ztMETRO. That is why a GNOME launch could
                 // report "listening" over a socket that refused a probe: nothing ever
                 // asked. It is asked on every VirGL launch now, whatever the desktop.
+                // zygone shows one container at a time. It admits a client only from
+                // the PID namespace it first let in (session.c let_in/owner_admit) and
+                // closes every other guest's client at the socket, which the devkit -
+                // zygone's client - reports as "Failed to open display", taking the
+                // shell with it. So the owner is read from zygone's own log and compared
+                // with this container before anything starts.
+                val owner = runCatching { DesktopLauncher.zygoneOwner() }.getOrNull()
+                if (owner == null) {
+                    Journal.record(
+                        "zygone's screen owner for '$name'",
+                        0,
+                        "zygone's log has no 'the screen is the guest's' line, so the owner could not be read; " +
+                            "this launch continues as it did before",
+                    )
+                } else {
+                    val ownerAlive = runCatching {
+                        Shell.su("test -d /proc/${owner.pid} && echo yes || echo no", 10_000).output.contains("yes")
+                    }.getOrDefault(false)
+                    val here = runCatching { DesktopLauncher.containerPidNs(name) }.getOrNull()
+                    Journal.record(
+                        "zygone's screen owner for '$name'",
+                        0,
+                        "zygone's log says: " + owner.line +
+                            (if (owner.refused.isBlank()) "" else " · last refusal: " + owner.refused) +
+                            " · that pid " + (if (ownerAlive) "is still running" else "is gone") +
+                            (if (here == null) " · this container's namespace could not be read"
+                            else " · this container is PID namespace $here"),
+                    )
+                    if (ownerAlive && here != null && owner.ns != here) {
+                        return DesktopOutcome(
+                            desktopNote,
+                            failure = "zygone is showing another container's desktop right now, so this launch would " +
+                                "be refused: zygone's own log says \"" + owner.line + "\", and this container is PID " +
+                                "namespace $here. zygone admits one container at a time and closes every other client " +
+                                "at the socket. End that desktop, or stop it, then launch this one again.",
+                        )
+                    }
+                }
+                // zygone's own display socket, before anything starts: what it is, who
+                // owns it and its mode, on the card and in the journal every launch. No
+                // claim about why a connect fails - only what was read.
+                val zyFacts = runCatching { DesktopLauncher.zygoneSocketFacts(name) }.getOrNull()
+                if (!zyFacts.isNullOrBlank()) {
+                    Journal.record("zygone display socket for '$name'", 0, zyFacts)
+                    desktopNote = (if (desktopNote.isBlank()) "" else desktopNote + " ") + zyFacts + "."
+                }
+                val zyConnect = runCatching {
+                    connectAs(name, plan.user, "/run/zygone/wayland-0", "zygone's display socket")
+                }.getOrNull()
+                if (zyConnect != null) {
+                    Journal.record(
+                        "connect as '${plan.user}' to zygone's display socket for '$name'",
+                        if (zyConnect.ok == true) 0 else 1,
+                        zyConnect.note,
+                    )
+                    if (zyConnect.ok == false) {
+                        return DesktopOutcome(
+                            desktopNote,
+                            failure = "The desktop's account '${plan.user}' could not open zygone's display socket " +
+                                "/run/zygone/wayland-0: " + zyConnect.note +
+                                " The devkit is zygone's client, so it would fail to open the display and take the " +
+                                "shell with it, so this launch stopped here rather than starting a compositor that " +
+                                "cannot present.",
+                        )
+                    }
+                }
                 // The container's own client is the authority. The app-side connect is
                 // advisory (its uid, its label); this one is the client that will draw,
                 // so a refusal here is what turns the launch into a CPU one, and it says
@@ -2016,8 +2082,10 @@ class LaunchService : Service() {
     /** What the container's own client said: ok, refused, or not asked (null). */
     private data class ConnectAnswer(val ok: Boolean?, val note: String)
 
-    private suspend fun virglConnectAs(name: String, user: String): ConnectAnswer {
-        val guest = dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET
+    private suspend fun virglConnectAs(name: String, user: String): ConnectAnswer =
+        connectAs(name, user, dev.auroxion.distros.data.Graphics.VIRGL_GUEST_SOCKET, "the VirGL socket")
+
+    private suspend fun connectAs(name: String, user: String, guest: String, what: String): ConnectAnswer {
         val shared = dev.auroxion.distros.data.VirglServer.SHARED_HOST_DIR
         val staged = runCatching {
             val f = java.io.File(cacheDir, "distros-connect")
@@ -2028,7 +2096,7 @@ class LaunchService : Service() {
         }.getOrNull()
         if (staged == null) {
             Journal.record(
-                "virgl connect as '$user' for '$name'",
+                "connect as '$user' to $what for '$name'",
                 1,
                 "the connect helper could not be written, so nothing was asked",
             )
@@ -2063,7 +2131,7 @@ class LaunchService : Service() {
             ?.removePrefix("__MODE__")?.trim().orEmpty()
         val refusedByUser = !executable || answer.isEmpty()
         Journal.record(
-            "virgl connect as '$user' for '$name'",
+            "connect as '$user' to $what for '$name'",
             if (answer.startsWith("connect ok")) 0 else 1,
             when {
                 !executable ->
