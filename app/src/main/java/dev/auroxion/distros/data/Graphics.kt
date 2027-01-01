@@ -418,9 +418,14 @@ object Graphics {
         // looks at Mesa's default, /tmp/.virgl_test, while the bridge puts the
         // socket at the bind mount, and the compositor falls back with nothing
         // said. Zygone's own script sets the same variable for its X11 path.
+        // GALLIUM_DRIVER is the one that selects the vtest client driver, and
+        // VTEST_SOCKET_NAME names the socket. MESA_LOADER_DRIVER_OVERRIDE is gone: it
+        // names a DRI driver library, and there is no "virpipe" driver - the vtest
+        // driver is virtio_gpu, and GALLIUM_DRIVER picks virpipe inside it. Setting it
+        // to a name that does not exist is at best ignored and at worst a fallback
+        // nobody reads. zygone's own drop-in sets only the two below.
         Mode.VirGL -> listOf(
             "GALLIUM_DRIVER" to "virpipe",
-            "MESA_LOADER_DRIVER_OVERRIDE" to "virpipe",
             "VTEST_SOCKET_NAME" to VIRGL_GUEST_SOCKET,
         )
         // Droidspaces' own Turnip steps name these two.

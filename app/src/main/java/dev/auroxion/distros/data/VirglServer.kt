@@ -50,6 +50,19 @@ object VirglServer {
     private const val FALLBACK_LOG = "/data/local/tmp/distros-virgl-fallback.log"
     // The bracket keeps the pattern from matching the shell command that carries
     // it, which is the classic way a pgrep finds itself.
+    /**
+     * The server's flags, in one place.
+     *
+     * Empty is upstream's default: accept a client, fork a child for it, keep
+     * accepting. Each child serves one client with its own renderer, so the
+     * compositor, the devkit and every GL app render in parallel and a hung client
+     * takes only its own child with it.
+     *
+     * The other shape is the single-process multiplexer: "--no-fork --multi-clients".
+     * It works on this phone (measured), but one thread then serves every client in
+     * turn. Flipping between them is this line and nothing else.
+     */
+    private const val SERVER_FLAGS = ""
     private const val MATCH = "libvirglserver[.]so"
     private const val TERMUX_MATCH = "virgl_test_server_android"
 
@@ -197,6 +210,29 @@ object VirglServer {
         )
     }
 
+    /**
+     * Whether the socket actually accepts a connection, asked by connecting.
+     *
+     * A socket file is not a listener: a server that bound and then died leaves the
+     * file behind, and every client that connects to it gets ECONNREFUSED while an
+     * existence check reports a healthy server. This is the only question the
+     * desktop actually asks, so it is asked the same way.
+     */
+    private fun acceptsConnection(path: String, timeoutMs: Int = 2_000): Boolean {
+        val sock = android.net.LocalSocket()
+        return try {
+            sock.connect(
+                android.net.LocalSocketAddress(path, android.net.LocalSocketAddress.Namespace.FILESYSTEM),
+                timeoutMs,
+            )
+            true
+        } catch (t: Throwable) {
+            false
+        } finally {
+            runCatching { sock.close() }
+        }
+    }
+
     /** What the server itself printed, without the probe's own markers. */
     private fun serverLines(out: String): String =
         out.substringAfter("__LOG__", "")
@@ -267,8 +303,12 @@ object VirglServer {
         // A server still running from an earlier install of this app is not this
         // build: its binary and its environment are the old ones, so a launch would
         // test yesterday's server and report it as today's. It is replaced.
+        // Compared with the path this app starts the server from, which is the staged
+        // copy, not the app's library directory: the server is always run from
+        // $SHARED_HOST_DIR so its libraries resolve, so comparing with the library
+        // path matched every healthy server and replaced it on every launch.
         if (now.phase == Phase.Listening && now.ours && now.exe.isNotBlank() &&
-            now.exe != binaryPath(context)
+            now.exe != "$SHARED_HOST_DIR/$LIB"
         ) {
             Shell.su(
                 "pkill -f '$MATCH' 2>/dev/null; i=0; while pgrep -f '$MATCH' >/dev/null 2>&1 && [ \$i -lt 25 ]; do sleep 0.2; i=\$((i+1)); done; " +
@@ -357,9 +397,10 @@ object VirglServer {
         // binary's compiled-in default, and TMPDIR is set to the same directory,
         // because both decide where the socket lands. The directory is the app's own:
         // it is the one the app binds into the container.
-        val first = Shell.su(
-            "mkdir -p '$SHARED_HOST_DIR' && chmod 0777 '$SHARED_HOST_DIR' && rm -f '$SOCKET' && " +
-                "cd '$libDir' && " +
+        // The shell that starts the server, waits for its socket and opens the socket
+        // to every user. One string, used by the first start and by the one restart
+        // below, so a restart cannot start a server with a different environment.
+        val envAndStart =
                 // Android's own libEGL and libGLESv2, under the names epoxy asks for.
                 // libvirglrenderer.so has no NEEDED libEGL: it dlopens libEGL.so.1 and
                 // libGLESv2.so.2, and Android calls them libEGL.so and libGLESv2.so, so
@@ -384,8 +425,13 @@ object VirglServer {
                 // setsid where the phone has it: the server has to outlive the shell
                 // that starts it, and nohup alone leaves it in the su session's
                 // process group.
-                "( if command -v setsid >/dev/null 2>&1; then setsid '$bin' --no-fork --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & " +
-                "else nohup '$bin' --no-fork --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & fi; echo \$! > /data/local/tmp/distros-virgl.pid ) ; " +
+                //
+                // SERVER_FLAGS is empty: upstream's own default, a forked child per
+                // client, so the compositor and every GL client render in parallel
+                // processes. The log then carries "client: ..." lines, one per client
+                // as it comes and goes, which is also how to count who is connected.
+                "( if command -v setsid >/dev/null 2>&1; then setsid '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & " +
+                "else nohup '$bin' $SERVER_FLAGS --socket-path '$SOCKET' </dev/null >$LOG 2>&1 & fi; echo \$! > /data/local/tmp/distros-virgl.pid ) ; " +
                 "i=0; while [ ! -S '$SOCKET' ] && [ \$i -lt $tries ]; do sleep 0.2; i=\$((i+1)); done; " +
                 "echo __PID__\$(cat /data/local/tmp/distros-virgl.pid 2>/dev/null); " +
                 "if [ -S '$SOCKET' ]; then echo __SOCK__yes; else echo __SOCK__no; fi; " +
@@ -394,6 +440,11 @@ object VirglServer {
                 // it with its own umask (0755), which the container's desktop user
                 // does not have. A client that cannot connect fails much later, in
                 // mesa, with an error that never names the permission.
+                //
+                // Do not remove this as cosmetic. Measured on the phone: without it the
+                // socket comes up 0755 root:root and the desktop's own account cannot
+                // connect at all, so the compositor dies at GL init while the server
+                // looks healthy. It is checked after the start below, not assumed.
                 "if [ -S '$SOCKET' ]; then if chmod 0777 '$SOCKET' 2>$SOCKET_DIR/.chmod.err; then " +
                 "echo __SOCKMODE__\$(stat -c %a '$SOCKET' 2>/dev/null); " +
                 "else echo __CHMODFAIL__\$(cat $SOCKET_DIR/.chmod.err 2>/dev/null); fi; fi; " +
@@ -401,7 +452,10 @@ object VirglServer {
                 "if [ -n \"\$p\" ] && kill -0 \"\$p\" 2>/dev/null; then echo __ALIVE__yes; else echo __ALIVE__no; fi; " +
                 "echo __EGLSYMS__\$(ls -l \"\$EGLDIR\" 2>&1 | awk '{print \$9, \$10, \$11}' | tr '\\n' ' '); " +
                 "echo __LDD__\$(ldd '$bin' 2>&1 | tr '\\n' ' ' | cut -c1-300); " +
-                "echo __LOG__; head -n 20 $LOG 2>/dev/null",
+                "echo __LOG__; head -n 20 $LOG 2>/dev/null"
+        val first = Shell.su(
+            "mkdir -p '$SHARED_HOST_DIR' && chmod 0777 '$SHARED_HOST_DIR' && rm -f '$SOCKET' && " +
+                "cd '$libDir' && " + envAndStart,
             waitMs.toLong() + 20_000,
         )
         if (first.output.contains("__SOCK__yes")) {
@@ -434,6 +488,42 @@ object VirglServer {
                     else -> "$SOCKET was chmod 0777; its mode was not read back"
                 },
             )
+            // A file is not a listener. A server that bound and then died leaves the
+            // file behind, and every client that connects to it is refused while this
+            // app's own check - "the socket is there" - reports a healthy server. A
+            // launch showed exactly that: socket 0777 at the right path, a process in
+            // its accept loop, and a client refused. So the answer is a connection,
+            // made here, and a refused one gets one clean restart before it is called
+            // a failure.
+            if (!acceptsConnection(SOCKET)) {
+                Journal.record(
+                    "VirGL server socket refused a connection",
+                    1,
+                    "$SOCKET exists and was opened to every user, but a connect to it was refused. " +
+                        "Restarting it once, then asking again.",
+                )
+                val retry = Shell.su(
+                    "pkill -f '$MATCH' 2>/dev/null; i=0; while pgrep -f '$MATCH' >/dev/null 2>&1 && [ \$i -lt 25 ]; do sleep 0.2; i=\$((i+1)); done; " +
+                        "mkdir -p '$SHARED_HOST_DIR' && chmod 0777 '$SHARED_HOST_DIR' && rm -f '$SOCKET' && cd '$libDir' && " +
+                        envAndStart,
+                    waitMs.toLong() + 20_000,
+                )
+                if (!retry.output.contains("__SOCK__yes") || !acceptsConnection(SOCKET)) {
+                    val said = serverLines(retry.output)
+                    val why = "the VirGL socket at $SOCKET exists but refuses connections" +
+                        (if (said.isBlank()) "" else ": " + said.take(400))
+                    lastLog = said
+                    lastFailure = why
+                    Journal.record("VirGL server socket still refused after a restart", 1, why)
+                    return state(context).copy(phase = Phase.Failed, log = said)
+                }
+                Journal.record(
+                    "VirGL server restarted and accepts connections",
+                    0,
+                    "the first server held the socket file but refused connections; after the restart a " +
+                        "connect to $SOCKET succeeded",
+                )
+            }
             return state(context)
         }
         val firstWords = serverLines(first.output)

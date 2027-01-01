@@ -1346,7 +1346,11 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
             // own environment, and a Wayland desktop that inherits it dies with "lost
             // connection to rendering server". Cleared, then this launch's own choice
             // is set below.
-            append("unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE VTEST_SOCKET_NAME LIBGL_ALWAYS_SOFTWARE\n")
+            // GSK_RENDERER goes with them: an image or a drop-in that sets it to cairo
+            // pins every GTK4 program, and gnome-shell's own toolkit, to the CPU
+            // renderer whatever Mesa does. It is set again below only when this launch
+            // really has no GL.
+            append("unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE VTEST_SOCKET_NAME LIBGL_ALWAYS_SOFTWARE GSK_RENDERER\n")
             append(envBlock)
             append("cd ").append(home).append(" 2>/dev/null\n")
             if (xwayland) {
