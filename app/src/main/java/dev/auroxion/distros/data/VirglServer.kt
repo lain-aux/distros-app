@@ -53,16 +53,22 @@ object VirglServer {
     /**
      * The server's flags, in one place.
      *
-     * Empty is upstream's default: accept a client, fork a child for it, keep
-     * accepting. Each child serves one client with its own renderer, so the
-     * compositor, the devkit and every GL app render in parallel and a hung client
-     * takes only its own child with it.
+     * "--no-fork --multi-clients": one process, one renderer, every client served in
+     * turn by a single select loop.
      *
-     * The other shape is the single-process multiplexer: "--no-fork --multi-clients".
-     * It works on this phone (measured), but one thread then serves every client in
-     * turn. Flipping between them is this line and nothing else.
+     * It is not the shape I would choose on paper - forking a child per client would
+     * let the compositor and each app render in parallel, and upstream defaults to it.
+     * It does not work on this phone. Measured on the device with everything else held
+     * constant: same socket path, same 0777 mode, same environment, same container,
+     * same launch. Under the fork default the server binds, reports the socket, and
+     * then accepts nothing - the app's own connect test is refused, the desktop user's
+     * connect is refused with errno 111, and no handshake ever reaches it. With these
+     * two flags it answered a handshake probe and served six clients at once.
+     *
+     * So: do not "improve" this back to the default without a phone to test on. The
+     * evidence is in the 1 Jan launch journals.
      */
-    private const val SERVER_FLAGS = ""
+    private const val SERVER_FLAGS = "--no-fork --multi-clients"
     private const val MATCH = "libvirglserver[.]so"
     private const val TERMUX_MATCH = "virgl_test_server_android"
 

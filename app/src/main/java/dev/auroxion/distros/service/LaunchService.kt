@@ -419,12 +419,29 @@ class LaunchService : Service() {
                 val diagVirpipe = dev.auroxion.distros.data.SafePrefs.bool(
                     getSharedPreferences("distros", 0), "virpipe_diag", false,
                 )
-                val virglPath = graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL || diagVirpipe
+                var virglPath = graphics.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL || diagVirpipe
                 // The server, whenever this launch resolves to VirGL. It used to sit
                 // inside the block that flips Droidspaces' own enable_virgl key, so on a
                 // container where that key was already on, nothing started it and nothing
                 // said so: that is why the log had no "listening" and no "not listening".
-                virglNote = virglPrelude(name, graphics, gHost, virglPath, attachOnly, virglNote)
+                // The prelude's verdict, not only its words. A launch that goes on to
+                // say "the phone's GPU draws through the VirGL server" after the app's
+                // own connect test was refused is worse than no note at all: it points
+                // every later look at the wrong layer. When the server will not accept a
+                // connection, this launch draws on the CPU and says so.
+                val prelude = virglPrelude(name, graphics, gHost, virglPath, attachOnly, virglNote)
+                virglNote = prelude.first
+                val virglUsable = prelude.second
+                if (!virglUsable) {
+                    virglPath = false
+                    virglNote = (if (virglNote.isBlank()) "" else virglNote + " ") +
+                        "VirGL was asked for and its server would not accept a connection, so this launch draws on the CPU."
+                    Journal.record(
+                        "VirGL unusable for '$name', drawing on the CPU",
+                        1,
+                        virglNote.take(500),
+                    )
+                }
                 val serverNote = ""
                 // Everything below that touches a container goes through droidspacesd
                 // when one is serving, and droidspacesd runs it in its own SELinux
@@ -679,7 +696,14 @@ class LaunchService : Service() {
                     name = name,
                     prefs = prefs,
                     desktopOverride = intent.getStringExtra(EXTRA_DESKTOP),
-                    graphics = graphics,
+                    // The prelude's verdict decides the resolution this launch carries:
+                    // a server that will not accept a connection means the CPU, and
+                    // everything downstream then says CPU instead of claiming a GPU
+                    // path that was just proved broken.
+                    graphics = if (virglUsable) graphics else
+                        dev.auroxion.distros.data.Graphics.forWayland(graphics, null).copy(
+                            why = "the VirGL server would not accept a connection, so this launch draws on the CPU",
+                        ),
                     virglPath = virglPath,
                     diagVirpipe = diagVirpipe,
                     gpuNote = gpuNote,
@@ -1741,15 +1765,18 @@ class LaunchService : Service() {
         virglPath: Boolean,
         attachOnly: Boolean,
         noteIn: String,
-    ): String {
+    ): Pair<String, Boolean> {
         var virglNote = noteIn
         var serverState: dev.auroxion.distros.data.VirglServer.State? = null
+        // True unless this launch asked for VirGL and the server could not serve it.
+        var usable = true
         if (!attachOnly && virglPath) {
             val server = runCatching {
                 dev.auroxion.distros.data.VirglServer.ensureRunning(applicationContext)
             }.getOrNull()
             serverState = server
             if (server?.phase != dev.auroxion.distros.data.VirglServer.Phase.Listening) {
+                usable = false
                 Journal.record(
                     "VirGL server for '$name' is not listening",
                     1,
@@ -1798,7 +1825,7 @@ class LaunchService : Service() {
                 if (libs.isBlank()) "the library report printed nothing" else libs.take(700),
             )
         }
-        return virglNote
+        return virglNote to usable
     }
 
     /**
