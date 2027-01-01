@@ -199,7 +199,12 @@ object DesktopLauncher {
      * still alive a minute in.
      */
     /**
-     * Who zygone is showing, in its own words.
+     * Who zygone is showing, in its own words. NOT CALLED yet.
+     *
+     * Kept for the check, not shipped as one: on 1 Jan his zygone log had no
+     * "refused pid ... is not the one shown" line at all, so a namespace mismatch is a
+     * hypothesis and not evidence, and a launch must not be refused on a hypothesis.
+     * Use it once a log shows the refusal.
      *
      * zygone admits one PID namespace per visit: src/session/session.c let_in() checks
      * owner_admit() and closes every other guest's client at the socket, which a GTK

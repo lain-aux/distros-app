@@ -1380,44 +1380,6 @@ class LaunchService : Service() {
                 // was the wlroots path for ztMETRO. That is why a GNOME launch could
                 // report "listening" over a socket that refused a probe: nothing ever
                 // asked. It is asked on every VirGL launch now, whatever the desktop.
-                // zygone shows one container at a time. It admits a client only from
-                // the PID namespace it first let in (session.c let_in/owner_admit) and
-                // closes every other guest's client at the socket, which the devkit -
-                // zygone's client - reports as "Failed to open display", taking the
-                // shell with it. So the owner is read from zygone's own log and compared
-                // with this container before anything starts.
-                val owner = runCatching { DesktopLauncher.zygoneOwner() }.getOrNull()
-                if (owner == null) {
-                    Journal.record(
-                        "zygone's screen owner for '$name'",
-                        0,
-                        "zygone's log has no 'the screen is the guest's' line, so the owner could not be read; " +
-                            "this launch continues as it did before",
-                    )
-                } else {
-                    val ownerAlive = runCatching {
-                        Shell.su("test -d /proc/${owner.pid} && echo yes || echo no", 10_000).output.contains("yes")
-                    }.getOrDefault(false)
-                    val here = runCatching { DesktopLauncher.containerPidNs(name) }.getOrNull()
-                    Journal.record(
-                        "zygone's screen owner for '$name'",
-                        0,
-                        "zygone's log says: " + owner.line +
-                            (if (owner.refused.isBlank()) "" else " · last refusal: " + owner.refused) +
-                            " · that pid " + (if (ownerAlive) "is still running" else "is gone") +
-                            (if (here == null) " · this container's namespace could not be read"
-                            else " · this container is PID namespace $here"),
-                    )
-                    if (ownerAlive && here != null && owner.ns != here) {
-                        return DesktopOutcome(
-                            desktopNote,
-                            failure = "zygone is showing another container's desktop right now, so this launch would " +
-                                "be refused: zygone's own log says \"" + owner.line + "\", and this container is PID " +
-                                "namespace $here. zygone admits one container at a time and closes every other client " +
-                                "at the socket. End that desktop, or stop it, then launch this one again.",
-                        )
-                    }
-                }
                 // zygone's own display socket, before anything starts: what it is, who
                 // owns it and its mode, on the card and in the journal every launch. No
                 // claim about why a connect fails - only what was read.
