@@ -399,53 +399,36 @@ fi
      * that produces the same tag where the image runs its own udev.
      */
     suspend fun ignoreVgemForMutter(name: String): String? {
-        // The host's /sys is the one that knows what a node is: inside the container
-        // /sys/class/drm came back empty (his 22:47 dump: the check printed NO_VGEM and
-        // mutter then added /dev/dri/renderD128 (vgem) anyway), while the host sees the
-        // whole tree. So the host names the node and its device numbers, and the
-        // container only writes the entry.
-        val hostScript = """
-for d in /sys/class/drm/renderD*; do
-  [ -e "${'$'}d" ] || continue
-  drv=${'$'}(basename "${'$'}(readlink -f "${'$'}d/device/driver" 2>/dev/null)" 2>/dev/null)
-  [ "${'$'}drv" = vgem ] || continue
-  echo "V=${'$'}{d##*/renderD}=${'$'}(cat "${'$'}d/dev" 2>/dev/null)"
-done
-"""
-        val hostList = runCatching { Shell.su(hostScript, 20_000).output }.getOrDefault("")
-        val nodes = hostList.lines().map { it.trim() }.filter { it.startsWith("V=") }
-            .mapNotNull { line ->
-                val parts = line.removePrefix("V=").split("=")
-                if (parts.size == 2 && parts[0].isNotBlank() && parts[1].contains(":")) parts[0] to parts[1] else null
-            }
-        if (nodes.isEmpty()) {
-            Journal.record(
-                "vgem and mutter in '$name'",
-                1,
-                "the host reports no vgem render node, so there is nothing to hide from mutter · host said: " +
-                    hostList.trim().ifBlank { "(nothing)" },
-            )
-            return null
-        }
-        val writes = nodes.joinToString("\n") { (n, mm) ->
-            """
-f=/run/udev/data/c$mm
-if [ -f "${'$'}f" ] && grep -qx 'T:mutter-device-ignore' "${'$'}f" 2>/dev/null; then
-  echo "ALREADY=renderD$n=$mm"
-else
-  printf 'T:mutter-device-ignore\n' >> "${'$'}f" 2>/dev/null && echo "TAGGED=renderD$n=$mm"
-fi
-""".trimIndent()
-        }
+        // Where the node actually is, and what it actually is: the container's own
+        // /dev/dri. /sys/class/drm is empty inside this container, and the host has no
+        // vgem at all (his 23:59 dump: "the host reports no vgem render node · host
+        // said: (nothing)" while /dev/dri/renderD128 was there and mutter took it). So
+        // the node is stat'ed where it lives, its major:minor comes from stat, and the
+        // udev entry is written and read back.
         val script = """
 mkdir -p /run/udev/data 2>/dev/null
-$writes
-printf 'ACTION=="add|change", SUBSYSTEM=="drm", DRIVERS=="vgem", TAG+="mutter-device-ignore"\n' > /etc/udev/rules.d/61-distros-ignore-vgem.rules 2>/dev/null && echo "RULE=written"
+for d in /dev/dri/renderD*; do
+  [ -e "${'$'}d" ] || continue
+  st=${'$'}(stat -c '%t:%T %a %u:%g' "${'$'}d" 2>/dev/null)
+  [ -n "${'$'}st" ] || { echo "NOSTAT=${'$'}d"; continue; }
+  hm=${'$'}{st%%:*}
+  rest=${'$'}{st#*:}
+  hn=${'$'}{rest%% *}
+  maj=${'$'}((0x${'$'}hm))
+  min=${'$'}((0x${'$'}hn))
+  f=/run/udev/data/c${'$'}maj:${'$'}min
+  if [ -f "${'$'}f" ] && grep -qx 'T:mutter-device-ignore' "${'$'}f" 2>/dev/null; then
+    echo "ALREADY=${'$'}d STAT=${'$'}st DEV=${'$'}maj:${'$'}min FILE=${'$'}f"
+  else
+    printf 'T:mutter-device-ignore\n' >> "${'$'}f" 2>/dev/null && echo "TAGGED=${'$'}d STAT=${'$'}st DEV=${'$'}maj:${'$'}min FILE=${'$'}f"
+  fi
+  echo "READBACK=${'$'}d ${'$'}f ${'$'}(cat "${'$'}f" 2>/dev/null | tr '\n' ' ')"
+done
+printf 'ACTION=="add|change", SUBSYSTEM=="drm", TAG+="mutter-device-ignore"\n' > /etc/udev/rules.d/61-distros-ignore-vgem.rules 2>/dev/null && echo "RULE=written"
 if command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules >/dev/null 2>&1; then
   udevadm trigger --subsystem-match=drm >/dev/null 2>&1 && echo "UDEVADM=reloaded"
 fi
 echo "DEV_DRI=${'$'}(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
-echo "SYS_DRM=${'$'}(ls /sys/class/drm 2>/dev/null | tr '\n' ' ')"
 echo "UDEV_DATA=${'$'}(ls /run/udev/data 2>/dev/null | tr '\n' ' ')"
 """
         val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
@@ -458,22 +441,20 @@ echo "UDEV_DATA=${'$'}(ls /run/udev/data 2>/dev/null | tr '\n' ' ')"
         }.getOrDefault("")
         val said = out.lines().map { it.trim() }.filter { it.isNotBlank() }
         val tagged = said.filter { it.startsWith("TAGGED=") || it.startsWith("ALREADY=") }
-            .joinToString(", ") { it.substringAfter("=") }
-        val note = if (tagged.isNotBlank())
-            "mutter is told to ignore this container's vgem render node(s) $tagged with the udev tag " +
-                "mutter-device-ignore (/run/udev/data/c<major>:<minor>), so it has no DRM device and takes its " +
-                "surfaceless renderer"
+        val readback = said.filter { it.startsWith("READBACK=") }
+        val note = if (tagged.isNotEmpty())
+            "mutter is told to ignore " + tagged.joinToString(", ") { it.substringAfter("=").substringBefore(" STAT=") } +
+                " with the udev tag mutter-device-ignore (" + tagged.joinToString(", ") { it.substringAfter("FILE=") } +
+                "), so it has no DRM device and takes its surfaceless renderer"
         else null
         Journal.record(
             "vgem and mutter in '$name'",
-            if (tagged.isNotBlank()) 0 else 1,
-            (note ?: "the tag could not be written") + " · host: " +
-                nodes.joinToString(", ") { "renderD${it.first}=${it.second}" } +
-                " · container: " + said.joinToString(" · "),
+            if (tagged.isNotEmpty()) 0 else 1,
+            (note ?: "no render node was tagged") +
+                " · " + said.joinToString(" · "),
         )
         return note
     }
-
 
     /**
      * mutter's own account of the device it took.
@@ -939,6 +920,44 @@ grep -aE 'Created .*renderer|selected as primary|Ignoring DRM device|Using GBM f
         val out = Shell.su("${Ds.BIN} --name='$name' ${arg}run 'id -u'", 20_000)
         val v = out.output.lines().lastOrNull { it.isNotBlank() }?.trim().orEmpty()
         return Uid(v, !out.timedOut && v.isNotEmpty())
+    }
+
+    /**
+     * What the desktop's own process left behind when it ended: the exit code, the
+     * signal if it was one, and when.
+     *
+     * The starter writes this file, so a compositor that dies without a word still
+     * has an answer that is not "dead".
+     */
+    suspend fun desktopExit(name: String): String? {
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'cat /tmp/zygone-desktop.exit 2>/dev/null | tr \"\\n\" \" \"'",
+            20_000,
+        ).output.trim()
+        return out.ifBlank { null }
+    }
+
+    /**
+     * The socket fds the desktop's own processes hold, with their inodes.
+     *
+     * This is how the fd in mesa's "lost connection to rendering server on 8" is
+     * matched to a real socket: the devkit's fd table, listed while it is alive.
+     */
+    suspend fun desktopClientSockets(name: String): String? {
+        val script = """
+for p in ${'$'}(ps -A -o pid=,comm= 2>/dev/null | awk '${'$'}2 == "mutter-devkit" || ${'$'}2 == "gnome-shell" {print ${'$'}1}'); do
+  comm=${'$'}(cat /proc/${'$'}p/comm 2>/dev/null)
+  fds=${'$'}(ls -l /proc/${'$'}p/fd 2>/dev/null | sed -n 's/.* \([0-9][0-9]*\) -> socket:\[\([0-9][0-9]*\)\].*/fd=/p' | tr '
+' ' ')
+  echo "pid ${'$'}p (${'$'}comm): ${'$'}fds"
+done
+"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
+        val out = Shell.su(
+            "${Ds.BIN} --name='$name' run 'echo $encoded | base64 -d > /tmp/.distros-fds.sh && sh /tmp/.distros-fds.sh 2>&1'",
+            25_000,
+        ).output.trim()
+        return out.ifBlank { null }
     }
 
     /** Whether the image's desktop is still the process it became. */
@@ -1451,10 +1470,12 @@ echo "GID=${'$'}gid GNAME=${'$'}gname INGROUP=${'$'}in OPEN=${'$'}opened"
             gfx?.resolved == Graphics.Mode.Software -> "CPU (llvmpipe; no VirGL and no render node)"
             else -> gfx?.resolved?.label ?: "none"
         }
-        // The DRM nodes are left exactly as they are: no udev rule, no tag, and no
-        // chown beyond ensureDriAccess above. Whether mutter takes the node and lands
-        // on kms_swrast is not something the app arranges or hides; it is read from
-        // mutter's own lines and named on the card.
+        // The DRM nodes are only made openable (ensureDriAccess above). The one thing
+        // the app does arrange is the udev tag that tells mutter to ignore the
+        // container's vgem render node on a VirGL launch - see ignoreVgemForMutter -
+        // because a gbm renderer on vgem is llvmpipe however the driver variables are
+        // set. What mutter then does with that is read from its own lines and named on
+        // the card.
         val virglLaunch = gfx?.resolved == Graphics.Mode.VirGL
         val softwareGtk = !virglLaunch && !glLibrary
 

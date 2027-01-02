@@ -1603,85 +1603,108 @@ class LaunchService : Service() {
                 if (!started.ok) {
                     desktopNote = "Starting the desktop inside the container failed: ${started.output.take(200)}"
                 } else {
-                    // Two samples, not one: a session that dies at five
-                    // seconds is not "still running".
-                    delay(3_000)
-                    var aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
-                    delay(3_000)
-                    var alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
-                    var desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
-                    // VirGL first, and if the compositor says the rendering server went
-                    // away, this launch does what he had to do by hand: it starts again
-                    // on the CPU, once, with no VTEST variables at all. mutter on this
-                    // phone cannot talk to that server, and which renderer worked is a
-                    // fact the app can establish for itself instead of a guess.
+                    // The compositor is watched for as long as this launch owns it, not
+                    // for a six-second window: his 00:00 dump has the shell die fourteen
+                    // seconds in, and the app said nothing and restarted nothing. While
+                    // it is up, the desktop's own socket fds and the server's connection
+                    // count are written down whenever they change, so the next dump can
+                    // match mesa's "lost connection to rendering server on 8" to a real
+                    // socket and name the side that closed it.
+                    var alive = true
+                    var desktopLog = ""
                     var rendererNote = ""
-                    if (!alive && dev.auroxion.distros.data.Graphics.looksLikeRenderFailure(desktopLog) &&
-                        gfx.resolved != dev.auroxion.distros.data.Graphics.Mode.Software
-                    ) {
-                        val cpu = dev.auroxion.distros.data.Graphics.forWayland(gfx, null)
-                        Journal.record(
-                            "renderer fallback for '$name'",
-                            1,
-                            "the compositor exited with the rendering-server failure; restarting once on the CPU. " +
-                                "Its own words: " + desktopLog.lines().firstOrNull {
-                                    dev.auroxion.distros.data.Graphics.looksLikeRenderFailure(it)
-                                }.orEmpty().trim(),
-                        )
-                        val retryPlan = planEnvFor(name, pick.plan, cpu, prefs, false, false)
-                        runCatching { DesktopLauncher.stopExisting(name) }
-                        delay(1_000)
-                        started = DesktopLauncher.start(name, retryPlan, cpu, sandbox)
-                        if (started.ok) {
-                            plan = retryPlan
-                            gfx = cpu
-                            rendererNote = "VirGL was tried first and the compositor died on the rendering " +
-                                "server, so this launch was restarted on the CPU (GALLIUM_DRIVER=llvmpipe, " +
-                                "GSK_RENDERER=cairo, no VTEST variables). "
-                            delay(3_000)
-                            aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
-                            delay(3_000)
-                            alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
-                            desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
-                        } else {
-                            rendererNote = "VirGL failed on the rendering server and the CPU restart did not start either: " +
-                                started.output.take(200) + ". "
+                    var restartedOnce = false
+                    var cpuRetried = false
+                    var lastSockets = ""
+                    var lastConnections = ""
+                    val watchedFrom = System.currentTimeMillis()
+                    while (true) {
+                        delay(3_000)
+                        val up = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
+                        val sockets = runCatching { DesktopLauncher.desktopClientSockets(name) }.getOrNull()
+                        if (!sockets.isNullOrBlank() && sockets != lastSockets) {
+                            Journal.record("the desktop's socket fds in '$name'", 0, sockets)
+                            lastSockets = sockets
                         }
-                    }
-                    // The devkit is the shell's only window: when its client dies, mutter
-                    // shuts the shell down with it ("Client error: socket disconnected",
-                    // "D-Bus client with active sessions vanished", "Shutting down GNOME
-                    // Shell"). Whatever ended it, one restart of the pair is worth more
-                    // than a dead container, and it is done once so a crash loop cannot
-                    // pass for progress.
-                    if (!alive && started.ok) {
+                        if (gfx.resolved == dev.auroxion.distros.data.Graphics.Mode.VirGL) {
+                            val conns = runCatching { dev.auroxion.distros.data.VirglServer.clients() }.getOrNull()
+                            if (!conns.isNullOrBlank() && conns != lastConnections) {
+                                Journal.record("virgl server connections in '$name'", 0, conns)
+                                lastConnections = conns
+                            }
+                        }
+                        if (up) {
+                            alive = true
+                            if (System.currentTimeMillis() - watchedFrom > 120_000) break
+                            continue
+                        }
+                        alive = false
+                        desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
+                        val exit = runCatching { DesktopLauncher.desktopExit(name) }.getOrNull()
+                        val seconds = ((System.currentTimeMillis() - watchedFrom) / 1000).toInt()
                         val why = desktopLog.lines().firstOrNull {
                             it.contains("lost connection to rendering server", true) ||
                                 it.contains("socket disconnected", true) ||
-                                it.contains("Shutting down", true)
+                                it.contains("Shutting down", true) ||
+                                it.contains("Failed to open display", true)
                         }?.trim().orEmpty()
                         Journal.record(
-                            "the desktop died within six seconds in '$name'",
+                            "the desktop died in '$name'",
                             1,
-                            (if (why.isBlank()) "the compositor was gone six seconds after it started" else "its own words: $why") +
-                                " · starting it again once",
+                            "it was up for ${seconds}s · exit: " + (exit ?: "not recorded") +
+                                (if (why.isBlank()) "" else " · its own words: $why") +
+                                " · the desktop's fds were: " + lastSockets.ifBlank { "(not listed)" } +
+                                " · the server held: " + lastConnections.ifBlank { "(not read)" },
+                        )
+                        if (!cpuRetried && dev.auroxion.distros.data.Graphics.looksLikeRenderFailure(desktopLog) &&
+                            gfx.resolved != dev.auroxion.distros.data.Graphics.Mode.Software
+                        ) {
+                            val cpu = dev.auroxion.distros.data.Graphics.forWayland(gfx, null)
+                            Journal.record(
+                                "renderer fallback for '$name'",
+                                1,
+                                "the compositor exited with the rendering-server failure; restarting once on the CPU",
+                            )
+                            val retryPlan = planEnvFor(name, pick.plan, cpu, prefs, false, false)
+                            runCatching { DesktopLauncher.stopExisting(name) }
+                            delay(1_000)
+                            val retried = runCatching { DesktopLauncher.start(name, retryPlan, cpu, sandbox) }.getOrNull()
+                            cpuRetried = true
+                            if (retried?.ok == true) {
+                                plan = retryPlan
+                                gfx = cpu
+                                startedDesktopFor.add(name)
+                                rendererNote = "VirGL was tried first and the compositor died on the rendering " +
+                                    "server, so this launch was restarted on the CPU. "
+                                continue
+                            }
+                            rendererNote = "VirGL failed on the rendering server and the CPU restart did not start either: " +
+                                (retried?.output?.take(200) ?: "no answer") + ". "
+                            break
+                        }
+                        if (restartedOnce) {
+                            rendererNote = rendererNote + "It died again ${seconds}s after the restart and was left stopped. "
+                            break
+                        }
+                        restartedOnce = true
+                        Journal.record(
+                            "restarting the desktop in '$name'",
+                            1,
+                            "it died ${seconds}s after it started" + (if (exit != null) " (exit $exit)" else "") +
+                                "; starting it once more",
                         )
                         runCatching { DesktopLauncher.stopExisting(name) }
                         delay(1_000)
                         val again = runCatching { DesktopLauncher.start(name, plan, gfx, sandbox) }.getOrNull()
                         if (again?.ok == true) {
                             startedDesktopFor.add(name)
-                            delay(3_000)
-                            aliveFirst = runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
-                            delay(3_000)
-                            alive = aliveFirst && runCatching { DesktopLauncher.alivePid(name) }.getOrDefault(true)
-                            desktopLog = runCatching { DesktopLauncher.logTail(name) }.getOrDefault("")
-                            rendererNote = rendererNote + "It exited within six seconds" +
-                                (if (why.isBlank()) "" else " ($why)") + ", so it was started again once" +
-                                (if (alive) " and stayed up." else " and it exited again.")
+                            rendererNote = rendererNote + "It died ${seconds}s after it started" +
+                                (if (exit != null) " (exit $exit)" else "") +
+                                (if (why.isBlank()) "" else " (\"$why\")") + ", so it was started again once. "
                         } else {
-                            rendererNote = rendererNote + "It exited within six seconds and the restart did not start: " +
-                                (again?.output?.take(200) ?: "no answer") + ". "
+                            rendererNote = rendererNote + "It died ${seconds}s after it started and the restart did " +
+                                "not start: " + (again?.output?.take(200) ?: "no answer") + ". "
+                            break
                         }
                     }
                     val sessions = runCatching { DesktopLauncher.sessionCount(name) }.getOrNull()

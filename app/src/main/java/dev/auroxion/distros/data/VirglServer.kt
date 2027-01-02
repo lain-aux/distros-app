@@ -273,10 +273,9 @@ for i in ${'$'}socks; do
   st=${'$'}(awk -v i="${'$'}i" '${'$'}7 == i {print ${'$'}6; exit}' /proc/net/unix 2>/dev/null)
   [ "${'$'}st" = "03" ] && connected=${'$'}((connected+1))
 done
-if [ "${'$'}mali" -gt 0 ]; then maliword=yes; else maliword=no; fi
-echo "${'$'}connected connection(s) open in the server · /dev/mali0 open in it: ${'$'}maliword"
+echo "${'$'}connected connection(s) open in the server"
 if [ "${'$'}kids" -eq 0 ]; then
-  echo "(one server process, --no-fork: a connection is not a context, so this count does not say whether a client is drawing)"
+  echo "(one server process, --no-fork: a connection is not a context. This count says how many sockets the server holds; what draws is the GL client's own renderer string)"
 fi
 """
         val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray())
