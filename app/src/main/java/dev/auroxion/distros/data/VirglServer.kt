@@ -53,22 +53,27 @@ object VirglServer {
     /**
      * The server's flags, in one place.
      *
-     * "--no-fork --multi-clients": one process, one renderer, every client served in
-     * turn by a single select loop.
+     * "--multi-clients" alone: upstream's default shape, a forked child per client,
+     * so the compositor and every GL client get their own process, renderer and EGL
+     * context.
      *
-     * It is not the shape I would choose on paper - forking a child per client would
-     * let the compositor and each app render in parallel, and upstream defaults to it.
-     * It does not work on this phone. Measured on the device with everything else held
-     * constant: same socket path, same 0777 mode, same environment, same container,
-     * same launch. Under the fork default the server binds, reports the socket, and
-     * then accepts nothing - the app's own connect test is refused, the desktop user's
-     * connect is refused with errno 111, and no handshake ever reaches it. With these
-     * two flags it answered a handshake probe and served six clients at once.
+     * This is the second attempt at it. On 1 Jan the same shape bound its socket and
+     * then accepted nothing (the app's connect was refused, the desktop user's connect
+     * was refused with errno 111), so the app moved to "--no-fork --multi-clients",
+     * which did serve clients. What that shape cannot do is survive a bad client: one
+     * process serves every connection in a single thread, and his 2 Jan dump has the
+     * devkit's own vtest connection reset by the server ("lost connection to rendering
+     * server on 8 read -1 104" - that 8 is the byte count of a vtest header, not a
+     * descriptor) with no probe running. A forked child per client is the one shape
+     * where a client's stream cannot disturb another's.
      *
-     * So: do not "improve" this back to the default without a phone to test on. The
-     * evidence is in the 1 Jan launch journals.
+     * Since 1 Jan the socket mode (0777), the staging of the libraries and the
+     * container-side connect all changed, which is why it is retried now. If it binds
+     * and refuses again, the journal says where: "app-side connect to the VirGL
+     * socket was refused" carries the server's own log and whether the process was
+     * alive, and "VirGL server did not listen on its first try" carries the rest.
      */
-    private const val SERVER_FLAGS = "--no-fork --multi-clients"
+    private const val SERVER_FLAGS = "--multi-clients"
     private const val MATCH = "libvirglserver[.]so"
     private const val TERMUX_MATCH = "virgl_test_server_android"
 
@@ -505,10 +510,11 @@ fi
                 // that starts it, and nohup alone leaves it in the su session's
                 // process group.
                 //
-                // SERVER_FLAGS is empty: upstream's own default, a forked child per
-                // client, so the compositor and every GL client render in parallel
-                // processes. The log then carries "client: ..." lines, one per client
-                // as it comes and goes, which is also how to count who is connected.
+                // SERVER_FLAGS is "--multi-clients": a forked child per client, so the
+                // compositor and every GL client render in their own processes. A child
+                // that dies cannot reset another client's stream, which is what the
+                // single-process shape did to the devkit. The children are counted from
+                // /proc, so nothing here depends on the log being unbuffered.
                 // No stdbuf. It was here to unbuffer the log, and it is a glibc
                 // coreutils trick: it sets LD_PRELOAD to libstdbuf.so and re-execs, and
                 // bionic has no such library. A launch that wrapped the server in it
@@ -584,13 +590,17 @@ fi
             // that matters, the desktop's own user inside the container
             // (LaunchService.virglConnectAs), and that one decides VirGL or CPU.
             if (!acceptsConnection(SOCKET)) {
+                // Exactly where acceptance fails, when it does: the shape, whether the
+                // process is still alive, and what the server itself printed.
                 Journal.record(
                     "app-side connect to the VirGL socket was refused",
                     1,
                     "$SOCKET exists and the server process is there, but a connect from this app's own uid was " +
                         "refused. Advisory only: the server is left alone, and the desktop's own client inside the " +
                         "container decides whether this launch is VirGL or CPU. If the desktop's client connects, " +
-                        "this was the app's label, not the server.",
+                        "this was the app's label, not the server. · shape: $SERVER_FLAGS · process alive: " +
+                        (first.output.contains("__ALIVE__yes")) + " · it printed: " +
+                        serverLines(first.output).ifBlank { "(nothing)" }.take(600),
                 )
             } else {
                 Journal.record("app-side connect to the VirGL socket", 0, "a connect to $SOCKET succeeded")

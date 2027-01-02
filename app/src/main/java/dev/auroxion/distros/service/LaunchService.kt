@@ -1617,6 +1617,8 @@ class LaunchService : Service() {
                     var cpuRetried = false
                     var lastSockets = ""
                     var lastConnections = ""
+                    var serverWasUp = false
+                    var serverRestarted = false
                     val watchedFrom = System.currentTimeMillis()
                     while (true) {
                         delay(3_000)
@@ -1631,6 +1633,40 @@ class LaunchService : Service() {
                             if (!conns.isNullOrBlank() && conns != lastConnections) {
                                 Journal.record("virgl server connections in '$name'", 0, conns)
                                 lastConnections = conns
+                            }
+                            // The server is watched too, so that the desktop is never the
+                            // thing that reports it died. If it goes while the desktop is
+                            // up, that is written down with its own state and last words,
+                            // and it is started once more.
+                            val srv = runCatching {
+                                dev.auroxion.distros.data.VirglServer.state(applicationContext)
+                            }.getOrNull()
+                            if (srv != null) {
+                                if (srv.phase == dev.auroxion.distros.data.VirglServer.Phase.Listening) {
+                                    serverWasUp = true
+                                } else if (serverWasUp) {
+                                    serverWasUp = false
+                                    Journal.record(
+                                        "the VirGL server went away during '$name'",
+                                        1,
+                                        srv.line + (if (srv.log.isBlank()) "" else " · it printed: " + srv.log.take(500)) +
+                                            (if (lastConnections.isBlank()) "" else " · connections before: $lastConnections"),
+                                    )
+                                    if (!serverRestarted) {
+                                        serverRestarted = true
+                                        val back = runCatching {
+                                            dev.auroxion.distros.data.VirglServer.ensureRunning(applicationContext)
+                                        }.getOrNull()
+                                        Journal.record(
+                                            "restarting the VirGL server for '$name'",
+                                            if (back?.phase == dev.auroxion.distros.data.VirglServer.Phase.Listening) 0 else 1,
+                                            back?.line ?: "no answer",
+                                        )
+                                        if (back?.phase == dev.auroxion.distros.data.VirglServer.Phase.Listening) {
+                                            serverWasUp = true
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (up) {
